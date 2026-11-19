@@ -21,18 +21,14 @@ permissions:
   contents: write
 
 jobs:
-  check-and-build:
-    runs-on: macos-latest
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      updates_available: ${{ steps.check-versions.outputs.updates_available }}
+      latest_ghostty: ${{ steps.check-versions.outputs.latest_ghostty }}
     steps:
-      - name: Checkout Swift Package
+      - name: Checkout Repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
 
       - name: Fetch Upstream Ghostty Tag
         id: check-versions
@@ -59,23 +55,38 @@ jobs:
 
           echo "Current Ghostty: $CURRENT_GHOSTTY"
 
-          if [[ "$LATEST_GHOSTTY" != "$CURRENT_GHOSTTY" ]]; then
+          if [[ -n "$LATEST_GHOSTTY" && "$LATEST_GHOSTTY" != "null" && "$LATEST_GHOSTTY" != "$CURRENT_GHOSTTY" ]]; then
             echo "updates_available=true" >> "$GITHUB_OUTPUT"
             echo "latest_ghostty=$LATEST_GHOSTTY" >> "$GITHUB_OUTPUT"
           else
-            if [[ "${{ github.event.inputs.force }}" == "true" ]]; then
+            if [[ "${{ github.event_name }}" == "push" || "${{ github.event.inputs.force }}" == "true" ]]; then
               echo "updates_available=true" >> "$GITHUB_OUTPUT"
+              echo "latest_ghostty=${LATEST_GHOSTTY:-$CURRENT_GHOSTTY}" >> "$GITHUB_OUTPUT"
             else
               echo "updates_available=false" >> "$GITHUB_OUTPUT"
+              echo "latest_ghostty=$CURRENT_GHOSTTY" >> "$GITHUB_OUTPUT"
             fi
-            echo "latest_ghostty=$CURRENT_GHOSTTY" >> "$GITHUB_OUTPUT"
           fi
 
+  build-and-release:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.updates_available == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Swift Package
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
       - name: Compile and Release
-        if: steps.check-versions.outputs.updates_available == 'true' || github.event.inputs.force == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LATEST_GHOSTTY: ${{ steps.check-versions.outputs.latest_ghostty }}
+          LATEST_GHOSTTY: ${{ needs.check-upstream.outputs.latest_ghostty }}
         run: |
           set -euo pipefail
 
