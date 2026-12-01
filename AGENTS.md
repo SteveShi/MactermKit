@@ -40,7 +40,7 @@ The `build_ghostty.sh` script:
 1. **GhosttyRuntime** (`GhosttyRuntime.swift`)
    - `@MainActor` singleton managing the global Ghostty app lifecycle
    - Holds `ghostty_app_t` and `ghostty_config_t` C handles
-   - Implements `DisplayLinkDelegate` to coordinate rendering with VSYNC
+   - Coalesces background `wakeup_cb` notifications via `OSAllocatedUnfairLock` in `scheduleTick()`
    - Maintains a weak registry of `GhosttySurfaceView` instances by address (for safe cross-thread callback lookups)
    - Tracks `activeSurface` for clipboard operations
 
@@ -78,21 +78,17 @@ The `build_ghostty.sh` script:
 ```swift
 // Top-level function, no actor isolation
 private func ghostty_wakeup_callback(userdata: UnsafeMutableRawPointer?) {
-    let bitPattern = Int(bitPattern: userdata)  // Convert to Sendable Int
-    DispatchQueue.main.async {
-        let opaque = UnsafeMutableRawPointer(bitPattern: bitPattern)!
-        let runtime = Unmanaged<GhosttyRuntime>.fromOpaque(opaque).takeUnretainedValue()
-        runtime.appTick()  // Safely and immediately tick on @MainActor
-    }
+    guard let userdata else { return }
+    let runtime = Unmanaged<GhosttyRuntime>.fromOpaque(userdata).takeUnretainedValue()
+    runtime.scheduleTick()  // Coalesces bursts onto MainActor via OSAllocatedUnfairLock
 }
 ```
 
 ### Rendering Flow
 
-1. Ghostty's C renderer detects changes and calls `ghostty_wakeup_callback` from a background thread.
-2. Callback dispatches directly to the main queue to execute `GhosttyRuntime.appTick()`, immediately draining the PTY pipe and processing terminal events without delay.
-3. `MSDisplayLink` coordinates with VSYNC to drive smooth cursor blink and animation ticks.
-4. Ghostty renders into the Metal layer of `GhosttySurfaceView`.
+1. Ghostty's C renderer/I/O thread detects mailbox work and calls `ghostty_wakeup_callback` from a background thread.
+2. `scheduleTick()` coalesces concurrent wakeups using an `OSAllocatedUnfairLock` so at most one `DispatchQueue.main.async` `appTick()` is queued at a time, draining the mailbox without flooding the main run loop.
+3. Ghostty's internal renderer thread drives VSYNC and draws directly into the Metal layer of `GhosttySurfaceView`.
 
 ### Auto-Update Workflow
 

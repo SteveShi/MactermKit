@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
+import os
 import UniformTypeIdentifiers
 import MactermKitCore
-import MSDisplayLink
 
 private extension NSWorkspace {
     func defaultApplicationURL(forExtension ext: String) -> URL? {
@@ -19,20 +19,8 @@ private extension NSWorkspace {
 // This is critical because this function is called from Ghostty's background renderer thread.
 private func ghostty_wakeup_callback(userdata: UnsafeMutableRawPointer?) {
     guard let userdata else { return }
-    
-    // Convert the pointer to an Int (bit pattern). Int is Sendable, 
-    // which allows it to cross from the background thread to the MainActor 
-    // without triggering Swift 6's data race detection for UnsafeMutableRawPointer.
-    let bitPattern = Int(bitPattern: userdata)
-    
-    DispatchQueue.main.async {
-        // Re-construct the pointer from the bit pattern on the main thread.
-        guard let opaque = UnsafeMutableRawPointer(bitPattern: bitPattern) else { return }
-        
-        // Now on the main thread, we can safely re-acquire the GhosttyRuntime (which is @MainActor)
-        let runtime = Unmanaged<GhosttyRuntime>.fromOpaque(opaque).takeUnretainedValue()
-        runtime.appTick()
-    }
+    let runtime = Unmanaged<GhosttyRuntime>.fromOpaque(userdata).takeUnretainedValue()
+    runtime.scheduleTick()
 }
 
 @MainActor
@@ -545,7 +533,7 @@ private final class WeakSurfaceView {
 }
 
 @MainActor
-public final class GhosttyRuntime: DisplayLinkDelegate {
+public final class GhosttyRuntime {
     public static let shared = GhosttyRuntime()
 
     public private(set) var app: ghostty_app_t?
@@ -571,8 +559,10 @@ public final class GhosttyRuntime: DisplayLinkDelegate {
     /// to resolve C callbacks safely across threads without dereferencing a raw
     /// (potentially dangling) pointer.
     private var surfaceViews: [Int: WeakSurfaceView] = [:]
-    
-    private let displayLink = DisplayLink()
+
+    /// Coalesces bursts of `wakeup_cb` notifications from background renderer/I/O threads
+    /// so the main run loop never gets flooded with redundant `appTick()` closures.
+    private let tickPendingLock = OSAllocatedUnfairLock(initialState: false)
 
     private init() {
         _ = ghostty_init(0, nil)
@@ -600,8 +590,6 @@ public final class GhosttyRuntime: DisplayLinkDelegate {
         if let cfg {
             self.app = ghostty_app_new(&runtimeCfg, cfg)
         }
-        
-        displayLink.delegatingObject(self)
     }
 
     /// Sets the color scheme (light or dark) across all surfaces of the Ghostty app.
@@ -611,7 +599,27 @@ public final class GhosttyRuntime: DisplayLinkDelegate {
     }
 
     public func setPendingTick() {
-        appTick()
+        scheduleTick()
+    }
+
+    /// Coalesces multiple concurrent wakeups into a single pending `DispatchQueue.main.async` tick.
+    /// Resets the pending flag *before* executing `appTick()` so wakeups arriving during `ghostty_app_tick`
+    /// schedule one follow-up tick and are never dropped.
+    nonisolated public func scheduleTick() {
+        let shouldDispatch = tickPendingLock.withLock { isPending -> Bool in
+            if isPending { return false }
+            isPending = true
+            return true
+        }
+        guard shouldDispatch else { return }
+
+        let bitPattern = Int(bitPattern: Unmanaged.passUnretained(self).toOpaque())
+        DispatchQueue.main.async {
+            guard let opaque = UnsafeMutableRawPointer(bitPattern: bitPattern) else { return }
+            let runtime = Unmanaged<GhosttyRuntime>.fromOpaque(opaque).takeUnretainedValue()
+            runtime.tickPendingLock.withLock { $0 = false }
+            runtime.appTick()
+        }
     }
 
     // MARK: - Surface view registry
@@ -642,12 +650,6 @@ public final class GhosttyRuntime: DisplayLinkDelegate {
 
     func surfaceView(forHandleKey key: Int) -> GhosttySurfaceView? {
         surfaceHandles[key]?.value
-    }
-
-    nonisolated public func synchronization(context: DisplayLinkCallbackContext) {
-        Task { @MainActor in
-            appTick()
-        }
     }
 
     public func appTick() {
