@@ -1,17 +1,22 @@
 import AppKit
 import Foundation
+import QuartzCore
 import MactermKitCore
 
 @MainActor
 public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     public let runtime: GhosttyRuntime
+    public let surfaceToken: UInt64
     public var isReadOnly: Bool = false
     public var menuBuilder: (@MainActor (GhosttySurfaceView, NSEvent) -> NSMenu?)?
     private nonisolated(unsafe) var surface: ghostty_surface_t? = nil
     private var surfaceConfig = GhosttySurfaceConfiguration()
     private var markedText: String? = nil
+    private var markedSelectedRange: NSRange = NSRange(location: NSNotFound, length: 0)
     private var accumulatedTexts: [String]? = nil
     private var interpretedCommandSelector: Selector? = nil
+    private var lastModifierFlags: NSEvent.ModifierFlags = []
+    private var rightMouseForwardedToGhostty: Bool = false
 
     public var rawSurface: ghostty_surface_t? {
         surface
@@ -110,16 +115,14 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         115, 119, 116, 121, // Home, End, Page Up, Page Down
     ]
 
-    /// Stable identity used as the registry key for cross-thread C callbacks.
-    private nonisolated var registryKey: Int {
-        Int(bitPattern: Unmanaged.passUnretained(self).toOpaque())
-    }
-
     public init(runtime: GhosttyRuntime = .shared, config: GhosttySurfaceConfiguration = GhosttySurfaceConfiguration()) {
         self.runtime = runtime
+        self.surfaceToken = runtime.allocateSurfaceToken()
         self.surfaceConfig = config
         super.init(frame: .zero)
-        wantsLayer = true
+        // Do NOT set `wantsLayer = true` before `setupSurfaceIfPossible()`:
+        // Ghostty's Metal renderer makes this NSView layer-hosting by setting
+        // `view.layer` BEFORE setting `view.wantsLayer = true`.
         setAccessibilityRole(.textArea)
         registerForDraggedTypes([.fileURL, .string])
         setupSurfaceIfPossible()
@@ -129,17 +132,48 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         fatalError("GhosttySurfaceView must be created programmatically; init(coder:) is not supported")
     }
 
-    deinit {
+    /// Explicitly tears down the underlying Ghostty surface synchronously on the main actor.
+    /// Safe to call multiple times; subsequent calls and `deinit` become no-ops for the surface.
+    @MainActor
+    public func tearDown() {
+        resizeThrottleWork?.cancel()
+        resizeThrottleWork = nil
         let surfaceToFree = surface
-        let key = registryKey
-        DispatchQueue.main.async { [runtime] in
-            if let surfaceToFree, runtime.activeSurface == surfaceToFree {
+        let handleKey = surfaceToFree.map { Int(bitPattern: $0) }
+        surface = nil
+        runtime.unregisterSurfaceView(token: surfaceToken, handleKey: handleKey)
+        if let surfaceToFree {
+            if runtime.activeSurface == surfaceToFree {
                 runtime.activeSurface = nil
             }
-            runtime.unregisterSurfaceView(forKey: key)
-            if let surfaceToFree {
-                runtime.unregisterSurfaceHandle(surfaceToFree)
+            ghostty_surface_free(surfaceToFree)
+        }
+    }
+
+    deinit {
+        let surfaceToFree = surface
+        let handleKey = surfaceToFree.map { Int(bitPattern: $0) }
+        let token = surfaceToken
+        // Synchronously unregister before freeing or dispatching so no C callback
+        // can ever resolve this dying view again (prevents UAF & ABA).
+        runtime.unregisterSurfaceView(token: token, handleKey: handleKey)
+
+        guard let surfaceToFree else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if runtime.activeSurface == surfaceToFree {
+                    runtime.activeSurface = nil
+                }
                 ghostty_surface_free(surfaceToFree)
+            }
+        } else {
+            let surfaceAddress = Int(bitPattern: surfaceToFree)
+            DispatchQueue.main.async { [runtime] in
+                guard let ptr = UnsafeMutableRawPointer(bitPattern: surfaceAddress) else { return }
+                if runtime.activeSurface == ptr {
+                    runtime.activeSurface = nil
+                }
+                ghostty_surface_free(ptr)
             }
         }
     }
@@ -203,11 +237,11 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     override public func keyDown(with event: NSEvent) {
         if isReadOnly { return }
         guard let surface = surface else { return }
-        
+
         let hasControlModifiers = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control)
         let isControlKey = Self.terminalControlKeyCodes.contains(event.keyCode)
         let markedTextBefore = self.hasMarkedText()
-        
+
         // If not in preedit, and this is a control key or command/ctrl shortcut,
         // bypass interpretKeyEvents to prevent macOS text system from intercepting it.
         if !markedTextBefore && (isControlKey || hasControlModifiers) {
@@ -215,15 +249,15 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
             NSAccessibility.post(element: self, notification: .valueChanged)
             return
         }
-        
+
         self.accumulatedTexts = []
         self.interpretedCommandSelector = nil
-        
+
         self.interpretKeyEvents([event])
-        
+
         let collected = self.accumulatedTexts
         self.accumulatedTexts = nil
-        
+
         // Case 1: Preedit was active and has now been committed by IME
         if markedTextBefore, let collectedText = collected, !collectedText.isEmpty {
             for text in collectedText {
@@ -232,7 +266,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
             NSAccessibility.post(element: self, notification: .valueChanged)
             return
         }
-        
+
         // Case 2: Normal typing committed text through IME / text system
         if let collectedText = collected, !collectedText.isEmpty {
             for text in collectedText {
@@ -241,7 +275,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
             NSAccessibility.post(element: self, notification: .valueChanged)
             return
         }
-        
+
         // Case 3: An interpreted command selector was triggered
         if self.interpretedCommandSelector != nil {
             self.interpretedCommandSelector = nil
@@ -251,16 +285,16 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
             NSAccessibility.post(element: self, notification: .valueChanged)
             return
         }
-        
+
         // Case 4: interpretKeyEvents produced no text and no command selector.
         // If we're not composing IME preedit text, send the key directly so it is never dropped!
         if !self.hasMarkedText() {
             sendDirectKey(event, to: surface)
         }
-        
+
         NSAccessibility.post(element: self, notification: .valueChanged)
     }
-    
+
     private func sendDirectKey(_ event: NSEvent, to surface: ghostty_surface_t) {
         let action = event.isARepeat ? GHOSTTY_ACTION_REPEAT : GHOSTTY_ACTION_PRESS
         var keyEvent = event.ghosttyKeyEvent(action)
@@ -298,20 +332,93 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
             ghostty_surface_key(surface, keyEvent)
         }
     }
-    
+
     override public func doCommand(by selector: Selector) {
         self.interpretedCommandSelector = selector
     }
 
     override public func keyUp(with event: NSEvent) {
+        if isReadOnly { return }
         guard let surface = surface else { return }
         let keyEvent = event.ghosttyKeyEvent(GHOSTTY_ACTION_RELEASE)
         ghostty_surface_key(surface, keyEvent)
     }
 
+    /// Computes whether a `flagsChanged` event represents a press or release by comparing
+    /// `currentFlags` against `previousFlags` for the changed modifier key.
+    nonisolated internal static func modifierKeyAction(
+        keyCode: UInt16,
+        currentFlags: NSEvent.ModifierFlags,
+        previousFlags: NSEvent.ModifierFlags
+    ) -> ghostty_input_action_e {
+        let currentRaw = currentFlags.rawValue
+        let previousRaw = previousFlags.rawValue
+
+        // Check device-specific L/R modifier bit first when available so simultaneous
+        // left+right modifier presses/releases are tracked accurately.
+        let deviceMask: UInt?
+        let genericFlag: NSEvent.ModifierFlags?
+        switch keyCode {
+        case 56: // Left Shift
+            deviceMask = UInt(NX_DEVICELSHIFTKEYMASK)
+            genericFlag = .shift
+        case 60: // Right Shift
+            deviceMask = UInt(NX_DEVICERSHIFTKEYMASK)
+            genericFlag = .shift
+        case 59: // Left Control
+            deviceMask = UInt(NX_DEVICELCTLKEYMASK)
+            genericFlag = .control
+        case 62: // Right Control
+            deviceMask = UInt(NX_DEVICERCTLKEYMASK)
+            genericFlag = .control
+        case 58: // Left Option
+            deviceMask = UInt(NX_DEVICELALTKEYMASK)
+            genericFlag = .option
+        case 61: // Right Option
+            deviceMask = UInt(NX_DEVICERALTKEYMASK)
+            genericFlag = .option
+        case 55: // Left Command
+            deviceMask = UInt(NX_DEVICELCMDKEYMASK)
+            genericFlag = .command
+        case 54: // Right Command
+            deviceMask = UInt(NX_DEVICERCMDKEYMASK)
+            genericFlag = .command
+        case 57: // Caps Lock
+            deviceMask = nil
+            genericFlag = .capsLock
+        case 63: // Fn
+            deviceMask = nil
+            genericFlag = .function
+        default:
+            deviceMask = nil
+            genericFlag = nil
+        }
+
+        if let deviceMask, (currentRaw & deviceMask) != (previousRaw & deviceMask) {
+            return (currentRaw & deviceMask) != 0 ? GHOSTTY_ACTION_PRESS : GHOSTTY_ACTION_RELEASE
+        }
+
+        if let genericFlag, currentFlags.contains(genericFlag) != previousFlags.contains(genericFlag) {
+            return currentFlags.contains(genericFlag) ? GHOSTTY_ACTION_PRESS : GHOSTTY_ACTION_RELEASE
+        }
+
+        let tracked: NSEvent.ModifierFlags = [.shift, .control, .option, .command, .capsLock, .function]
+        let added = currentFlags.intersection(tracked).subtracting(previousFlags.intersection(tracked))
+        return added.isEmpty ? GHOSTTY_ACTION_RELEASE : GHOSTTY_ACTION_PRESS
+    }
+
     override public func flagsChanged(with event: NSEvent) {
+        let currentFlags = event.modifierFlags
+        let action = Self.modifierKeyAction(
+            keyCode: event.keyCode,
+            currentFlags: currentFlags,
+            previousFlags: lastModifierFlags
+        )
+        lastModifierFlags = currentFlags
+
+        if isReadOnly { return }
         guard let surface = surface else { return }
-        let keyEvent = event.ghosttyKeyEvent(GHOSTTY_ACTION_PRESS)
+        let keyEvent = event.ghosttyKeyEvent(action)
         ghostty_surface_key(surface, keyEvent)
     }
 
@@ -322,6 +429,9 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     /// `scrollWheel`).
     private func sendMousePos(_ event: NSEvent) {
         guard let surface = surface else { return }
+        if isReadOnly && ghostty_surface_mouse_captured(surface) {
+            return
+        }
         let loc = convert(event.locationInWindow, from: nil)
         ghostty_surface_mouse_pos(surface, loc.x, bounds.height - loc.y, event.ghosttyMouseMods)
     }
@@ -332,6 +442,9 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
                                  _ button: ghostty_input_mouse_button_e,
                                  with event: NSEvent) {
         guard let surface = surface else { return }
+        if isReadOnly && ghostty_surface_mouse_captured(surface) {
+            return
+        }
         sendMousePos(event)
         _ = ghostty_surface_mouse_button(surface, state, button, event.ghosttyMouseMods)
     }
@@ -367,29 +480,44 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     override public func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_RIGHT, with: event)
-        
+
+        // When the terminal app has captured mouse reporting (e.g. tmux, vim, htop)
+        // and Shift is not held to override, forward right-click to Ghostty instead
+        // of opening the context menu.
+        let isShiftHeld = event.modifierFlags.contains(.shift)
+        if let surface, ghostty_surface_mouse_captured(surface), !isShiftHeld {
+            rightMouseForwardedToGhostty = true
+            if !isReadOnly {
+                sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_RIGHT, with: event)
+            }
+            return
+        }
+
+        rightMouseForwardedToGhostty = false
         let targetMenu: NSMenu?
         if let custom = menuBuilder {
             targetMenu = custom(self, event)
         } else {
             targetMenu = self.menu(for: event)
         }
-        
+
         if let targetMenu {
             NSMenu.popUpContextMenu(targetMenu, with: event, for: self)
         }
-        
-        sendMouseButton(GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_RIGHT, with: event)
     }
 
     override public func rightMouseUp(with event: NSEvent) {
-        // Handled in rightMouseDown.
+        if rightMouseForwardedToGhostty {
+            rightMouseForwardedToGhostty = false
+            if !isReadOnly {
+                sendMouseButton(GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_RIGHT, with: event)
+            }
+        }
     }
 
     override public func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
-        
+
         let copyItem = NSMenuItem(
             title: String(localized: "Copy"),
             action: #selector(copyAction(_:)),
@@ -398,7 +526,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         copyItem.target = self
         copyItem.isEnabled = selectedText != nil
         menu.addItem(copyItem)
-        
+
         let searchItem = NSMenuItem(
             title: String(localized: "Search with Google"),
             action: #selector(searchWithGoogleAction(_:)),
@@ -407,28 +535,21 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         searchItem.target = self
         searchItem.isEnabled = selectedText != nil
         menu.addItem(searchItem)
-        
+
         let pasteItem = NSMenuItem(
             title: String(localized: "Paste"),
             action: #selector(pasteAction(_:)),
             keyEquivalent: "v"
         )
         pasteItem.target = self
+        pasteItem.isEnabled = !isReadOnly
         menu.addItem(pasteItem)
-        
-        menu.addItem(NSMenuItem.separator())
-        
-        let servicesItem = NSMenuItem(title: String(localized: "Services"), action: nil, keyEquivalent: "")
-        let servicesSubmenu = NSMenu()
-        NSApp.servicesMenu = servicesSubmenu
-        servicesItem.submenu = servicesSubmenu
-        menu.addItem(servicesItem)
-        
+
         return menu
     }
-    
+
     public func resetTerminal() {
-        guard let surface = surface else { return }
+        guard !isReadOnly, let surface = surface else { return }
         let resetSeq = "\u{001B}c"
         resetSeq.withCString { cStr in
             ghostty_surface_text(surface, cStr, UInt(resetSeq.utf8.count))
@@ -436,7 +557,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     }
 
     public func writeText(_ text: String) {
-        guard let surface = surface else { return }
+        guard !isReadOnly, let surface = surface else { return }
         text.withCString { cStr in
             ghostty_surface_text(surface, cStr, UInt(text.utf8.count))
         }
@@ -445,7 +566,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     /// Pastes text into the terminal using Ghostty's paste machinery
     /// (bracketed paste, Kitty paste mode, and paste safety protections).
     public func pasteText(_ text: String) {
-        guard let surface = surface, !isReadOnly else { return }
+        guard !isReadOnly, let surface = surface else { return }
         text.utf8CString.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
             base.withMemoryRebound(to: CChar.self, capacity: buffer.count) { cStr in
@@ -453,36 +574,61 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
             }
         }
     }
-    
+
+    nonisolated internal static func googleSearchURL(for query: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.google.com"
+        components.path = "/search"
+        components.queryItems = [URLQueryItem(name: "q", value: query)]
+        // URLComponents leaves '+' unencoded in query items, but Google Search treats '+'
+        // as a space under application/x-www-form-urlencoded.
+        if let encodedQuery = components.percentEncodedQuery {
+            components.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
+    }
+
     @objc public func searchWithGoogleAction(_ sender: Any) {
         guard let selectedText = self.selectedText,
-              let encoded = selectedText.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://www.google.com/search?q=\(encoded)") else {
+              let url = Self.googleSearchURL(for: selectedText) else {
             return
         }
         NSWorkspace.shared.open(url)
     }
-    
+
     @objc public func copyAction(_ sender: Any) {
         guard let selectedText = self.selectedText else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(selectedText, forType: .string)
     }
-    
-    public static func shellEscapePath(_ path: String) -> String {
-        let specialCharacters = CharacterSet(charactersIn: " \t\n\r\"'\\()[]{}*?~&|;<>`$#!^")
-        if path.rangeOfCharacter(from: specialCharacters) == nil {
+
+    /// Escapes a filesystem path for safe pasting into a POSIX shell using single-quoting.
+    /// Safe unquoted ASCII paths are returned unchanged; any other path is wrapped in `'...'`
+    /// with embedded single quotes escaped as `'\''`.
+    nonisolated public static func shellEscapePath(_ path: String) -> String {
+        guard !path.isEmpty else { return "''" }
+
+        let isSimpleSafePath = path.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || v == 0x2F // /
+                || v == 0x2E // .
+                || v == 0x5F // _
+                || v == 0x2D // -
+                || v == 0x2B // +
+                || v == 0x40 // @
+                || v == 0x3A // :
+        }
+        if isSimpleSafePath {
             return path
         }
-        var result = ""
-        for char in path {
-            if String(char).rangeOfCharacter(from: specialCharacters) != nil {
-                result.append("\\")
-            }
-            result.append(char)
-        }
-        return result
+
+        let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
+        return "'\(escaped)'"
     }
 
     @objc public func pasteAction(_ sender: Any) {
@@ -534,30 +680,48 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         sendMouseButton(GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_MIDDLE, with: event)
     }
 
+    /// Encodes `ghostty_input_scroll_mods_t` matching Ghostty's `input.mouse.ScrollMods`
+    /// packed struct (`bit 0 = precision`, `bits 1..3 = Momentum` enum `0...6`).
+    nonisolated internal static func encodeScrollMods(
+        hasPreciseScrollingDeltas: Bool,
+        momentumPhase: NSEvent.Phase
+    ) -> Int32 {
+        var scrollMods: Int32 = 0
+        if hasPreciseScrollingDeltas {
+            scrollMods |= 0b0000_0001
+        }
+
+        let momentum: Int32
+        switch momentumPhase {
+        case .began:
+            momentum = Int32(GHOSTTY_MOUSE_MOMENTUM_BEGAN.rawValue)
+        case .stationary:
+            momentum = Int32(GHOSTTY_MOUSE_MOMENTUM_STATIONARY.rawValue)
+        case .changed:
+            momentum = Int32(GHOSTTY_MOUSE_MOMENTUM_CHANGED.rawValue)
+        case .ended:
+            momentum = Int32(GHOSTTY_MOUSE_MOMENTUM_ENDED.rawValue)
+        case .cancelled:
+            momentum = Int32(GHOSTTY_MOUSE_MOMENTUM_CANCELLED.rawValue)
+        case .mayBegin:
+            momentum = Int32(GHOSTTY_MOUSE_MOMENTUM_MAY_BEGIN.rawValue)
+        default:
+            momentum = Int32(GHOSTTY_MOUSE_MOMENTUM_NONE.rawValue)
+        }
+        scrollMods |= (momentum & 0b0000_0111) << 1
+        return scrollMods
+    }
+
     override public func scrollWheel(with event: NSEvent) {
         guard let surface = surface else { return }
+        if isReadOnly && ghostty_surface_mouse_captured(surface) {
+            return
+        }
 
         // First tell Ghostty where the mouse is so it can resolve the correct surface
         let loc = convert(event.locationInWindow, from: nil)
         ghostty_surface_mouse_pos(surface, loc.x, bounds.height - loc.y,
                                   ghostty_input_mods_e(GHOSTTY_MODS_NONE.rawValue))
-
-        // Build scroll mods:
-        //   bit 0 = precision_scroll (trackpad / smooth scroll events)
-        //   bit 1 = momentum_scroll  (kinetic deceleration phase)
-        //   bit 2 = begin            (gesture began)
-        //   bit 3 = end              (gesture ended)
-        var scrollMods: Int32 = 0
-
-        let isPrecise = event.hasPreciseScrollingDeltas
-        if isPrecise { scrollMods |= 1 }
-
-        // A non-empty momentumPhase means we are in the kinetic deceleration phase.
-        let hasMomentum = event.momentumPhase != []
-        if hasMomentum { scrollMods |= 2 }
-
-        if event.phase == .began { scrollMods |= 1 << 2 }
-        if event.phase == .ended || event.phase == .cancelled { scrollMods |= 1 << 3 }
 
         // Reduce tiny jitter during .mayBegin to better match NSScrollView feel
         if event.phase == .mayBegin {
@@ -566,6 +730,12 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
                 return
             }
         }
+
+        let isPrecise = event.hasPreciseScrollingDeltas
+        let scrollMods = Self.encodeScrollMods(
+            hasPreciseScrollingDeltas: isPrecise,
+            momentumPhase: event.momentumPhase
+        )
 
         // macOS scrollingDeltaY is already adjusted for the "Natural Scrolling"
         // preference, so pass it directly. Ghostty's Y axis is positive-up
@@ -593,7 +763,9 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         guard let app = runtime.app else { return }
         var config = ghostty_surface_config_new()
 
-        config.userdata = Unmanaged.passUnretained(self).toOpaque()
+        // Store the monotonic surface token (never a raw object pointer) as userdata
+        // to eliminate pointer-reuse ABA and dangling-pointer UAF in C callbacks.
+        config.userdata = UnsafeMutableRawPointer(bitPattern: UInt(surfaceToken))
         config.platform_tag = GHOSTTY_PLATFORM_MACOS
         config.platform = ghostty_platform_u(macos: ghostty_platform_macos_s(
             nsview: Unmanaged.passUnretained(self).toOpaque()
@@ -637,8 +809,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
 
         // Register for cross-thread C callbacks only once a surface exists.
         if let surface {
-            runtime.registerSurfaceView(self, forKey: registryKey)
-            runtime.registerSurfaceHandle(surface, forView: self)
+            runtime.registerSurfaceView(self, token: surfaceToken, handle: surface)
         }
     }
 
@@ -665,7 +836,19 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private var lastReportedSize: CGSize = .zero
-    private var resizeDebounceWork: DispatchWorkItem?
+    private var lastResizeDispatchTime: CFTimeInterval = 0
+    private var resizeThrottleWork: DispatchWorkItem?
+    private static let resizeThrottleInterval: CFTimeInterval = 0.03
+
+    private func applySurfaceSizeNow() {
+        guard let surface = surface else { return }
+        let size = convertToBacking(bounds.size)
+        guard size.width > 0, size.height > 0 else { return }
+        guard size != lastReportedSize else { return }
+        lastReportedSize = size
+        lastResizeDispatchTime = CACurrentMediaTime()
+        ghostty_surface_set_size(surface, UInt32(size.width), UInt32(size.height))
+    }
 
     private func updateSurfaceSize() {
         guard surface != nil else { return }
@@ -673,65 +856,72 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         guard size.width > 0, size.height > 0 else { return }
         guard size != lastReportedSize else { return }
 
-        // Cancel any pending debounced resize to coalesce rapid changes
-        // (e.g. SwiftUI .inspector() panel open/close animation)
-        resizeDebounceWork?.cancel()
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastResizeDispatchTime
 
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, let surface = self.surface else { return }
-            let finalSize = self.convertToBacking(self.bounds.size)
-            guard finalSize.width > 0, finalSize.height > 0 else { return }
-            guard finalSize != self.lastReportedSize else { return }
-            self.lastReportedSize = finalSize
-            ghostty_surface_set_size(surface, UInt32(finalSize.width), UInt32(finalSize.height))
+        // Leading-edge throttle: apply immediately when the throttle window has
+        // elapsed so continuous live window resizing updates smoothly without starving.
+        if elapsed >= Self.resizeThrottleInterval {
+            resizeThrottleWork?.cancel()
+            resizeThrottleWork = nil
+            applySurfaceSizeNow()
+            return
         }
-        resizeDebounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+
+        // Trailing-edge delivery: keep the existing scheduled deadline rather than
+        // cancelling and pushing it out on every animation frame.
+        guard resizeThrottleWork == nil else { return }
+        let remaining = max(0.005, Self.resizeThrottleInterval - elapsed)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.resizeThrottleWork = nil
+            self.applySurfaceSizeNow()
+        }
+        resizeThrottleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    }
+
+    /// Strips line breaks (`\r`, `\n`) and NUL (`\0`) from Ghostty config values to
+    /// prevent config directive injection (e.g. `"#000000\ncommand = evil"`).
+    nonisolated internal static func sanitizeConfigValue(_ value: String) -> String {
+        String(value.unicodeScalars.filter { scalar in
+            scalar.value != 0x0A && scalar.value != 0x0D && scalar.value != 0x00
+        })
     }
 
     public func applyTheme(_ theme: GhosttyThemeDefinition) {
         guard let surface = surface else { return }
-        
+
         var configLines: [String] = []
-        configLines.append("background = \(theme.background)")
-        configLines.append("foreground = \(theme.foreground)")
+        configLines.append("background = \(Self.sanitizeConfigValue(theme.background))")
+        configLines.append("foreground = \(Self.sanitizeConfigValue(theme.foreground))")
         if let cursorColor = theme.cursorColor {
-            configLines.append("cursor-color = \(cursorColor)")
+            configLines.append("cursor-color = \(Self.sanitizeConfigValue(cursorColor))")
         }
         if let cursorText = theme.cursorText {
-            configLines.append("cursor-text = \(cursorText)")
+            configLines.append("cursor-text = \(Self.sanitizeConfigValue(cursorText))")
         }
         if let selectionBackground = theme.selectionBackground {
-            configLines.append("selection-background = \(selectionBackground)")
+            configLines.append("selection-background = \(Self.sanitizeConfigValue(selectionBackground))")
         }
         if let selectionForeground = theme.selectionForeground {
-            configLines.append("selection-foreground = \(selectionForeground)")
+            configLines.append("selection-foreground = \(Self.sanitizeConfigValue(selectionForeground))")
         }
         for index in theme.palette.keys.sorted() {
             if let color = theme.palette[index] {
-                configLines.append("palette = \(index)=\(color)")
+                configLines.append("palette = \(index)=\(Self.sanitizeConfigValue(color))")
             }
         }
-        
-        let configContents = configLines.joined(separator: "\n")
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ghostty-theme-\(UUID().uuidString)")
-            .appendingPathExtension("conf")
-            
-        do {
-            try configContents.write(to: url, atomically: true, encoding: .utf8)
-            defer {
-                try? FileManager.default.removeItem(at: url)
-            }
-            
-            if let nextConfig = ghostty_config_new() {
-                ghostty_config_load_file(nextConfig, url.path)
-                ghostty_config_finalize(nextConfig)
-                ghostty_surface_update_config(surface, nextConfig)
-                ghostty_config_free(nextConfig)
-            }
-        } catch {
-            NSLog("Failed to write theme configuration: \(error)")
+
+        // Always re-assert secure clipboard policies so applying a theme never
+        // resets `clipboard-read` or `clipboard-write` back to permissive defaults.
+        configLines.append(contentsOf: GhosttyRuntime.secureBaseConfigLines)
+
+        if let nextConfig = ghostty_config_new() {
+            GhosttyRuntime.loadConfigLines(configLines, into: nextConfig)
+            ghostty_config_finalize(nextConfig)
+            ghostty_surface_update_config(surface, nextConfig)
+            ghostty_config_free(nextConfig)
         }
     }
 }
@@ -777,10 +967,11 @@ extension GhosttySurfaceView {
         } else {
             return
         }
-        
+
         self.markedText = nil
+        self.markedSelectedRange = NSRange(location: NSNotFound, length: 0)
         ghostty_surface_preedit(surface, nil, 0)
-        
+
         if accumulatedTexts != nil {
             accumulatedTexts?.append(text)
         } else {
@@ -788,8 +979,12 @@ extension GhosttySurfaceView {
         }
         NSAccessibility.post(element: self, notification: .valueChanged)
     }
-    
+
     public func setMarkedText(_ markedText: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        if isReadOnly {
+            unmarkText()
+            return
+        }
         guard let surface = surface else { return }
         let text: String
         if let attrStr = markedText as? NSAttributedString {
@@ -799,35 +994,45 @@ extension GhosttySurfaceView {
         } else {
             return
         }
-        
+
         if text.isEmpty {
             self.unmarkText()
             return
         }
-        
+
         self.markedText = text
+        let utf16Length = text.utf16.count
+        if selectedRange.location == NSNotFound {
+            self.markedSelectedRange = NSRange(location: utf16Length, length: 0)
+        } else {
+            let clampedLocation = min(max(0, selectedRange.location), utf16Length)
+            let clampedLength = min(max(0, selectedRange.length), utf16Length - clampedLocation)
+            self.markedSelectedRange = NSRange(location: clampedLocation, length: clampedLength)
+        }
+
         text.withCString { cStr in
             ghostty_surface_preedit(surface, cStr, UInt(text.utf8.count))
         }
     }
-    
+
     public func unmarkText() {
-        guard let surface = surface else { return }
         self.markedText = nil
+        self.markedSelectedRange = NSRange(location: NSNotFound, length: 0)
+        guard let surface = surface else { return }
         ghostty_surface_preedit(surface, nil, 0)
     }
-    
+
     public func hasMarkedText() -> Bool {
         return markedText != nil
     }
-    
+
     public func markedRange() -> NSRange {
         if let text = markedText {
             return NSRange(location: 0, length: text.utf16.count)
         }
         return NSRange(location: NSNotFound, length: 0)
     }
-    
+
     public var selectedText: String? {
         guard let surface = surface else { return nil }
         guard ghostty_surface_has_selection(surface) else { return nil }
@@ -946,69 +1151,102 @@ extension GhosttySurfaceView {
     }
 
     public func selectedRange() -> NSRange {
+        if hasMarkedText() {
+            if markedSelectedRange.location != NSNotFound {
+                return markedSelectedRange
+            }
+            return NSRange(location: markedText?.utf16.count ?? 0, length: 0)
+        }
         if let selectedText = self.selectedText {
             return NSRange(location: 0, length: selectedText.utf16.count)
         }
         return NSRange(location: NSNotFound, length: 0)
     }
-    
+
     public func validAttributesForMarkedText() -> [NSAttributedString.Key] {
         return []
     }
-    
+
     public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        guard let selectedText = self.selectedText else { return nil }
-        let nsStr = selectedText as NSString
-        let safeRange = NSIntersectionRange(range, NSRange(location: 0, length: nsStr.length))
-        if safeRange.length > 0 {
-            let sub = nsStr.substring(with: safeRange)
-            return NSAttributedString(string: sub)
-        }
-        return nil
+        let sourceText: String? = hasMarkedText() ? markedText : self.selectedText
+        guard let sourceText else { return nil }
+        let nsStr = sourceText as NSString
+        let fullRange = NSRange(location: 0, length: nsStr.length)
+        let safeRange = NSIntersectionRange(range, fullRange)
+        guard safeRange.location != NSNotFound, safeRange.length > 0 else { return nil }
+
+        // Expand to composed character sequence boundaries so UTF-16 surrogate pairs
+        // (e.g. emoji or CJK Extension B) are never split.
+        let composedRange = nsStr.rangeOfComposedCharacterSequences(for: safeRange)
+        actualRange?.pointee = composedRange
+        return NSAttributedString(string: nsStr.substring(with: composedRange))
     }
-    
+
     public func characterIndex(for point: NSPoint) -> Int {
         return NSNotFound
     }
-    
+
     public func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
-        guard let surface = surface else { return .zero }
-        
-        let scale = self.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? Self.fallbackBackingScaleFactor
-        
-        // If we have selected text, return the selection's physical top-left converted to screen coordinates.
-        var textStruct = ghostty_text_s()
-        if ghostty_surface_read_selection(surface, &textStruct) {
-            defer {
-                ghostty_surface_free_text(surface, &textStruct)
-            }
-            let logicalX = CGFloat(textStruct.tl_px_x) / scale
-            let textHeight = CGFloat(surfaceConfig.fontSize > 0 ? surfaceConfig.fontSize : 14)
-            let logicalY = bounds.height - (CGFloat(textStruct.tl_px_y) / scale) - textHeight
-            
-            let rectInView = NSRect(x: logicalX, y: logicalY, width: 100, height: textHeight)
-            let rectInWindow = self.convert(rectInView, to: nil)
-            return self.window?.convertToScreen(rectInWindow) ?? .zero
+        guard let surface = surface else {
+            actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+            return .zero
         }
-        
-        // Otherwise fallback to the IME cursor point.
+
+        // When composing IME preedit text, always prioritize the live IME cursor point
+        // over any existing selection so the candidate window tracks the cursor.
+        if !hasMarkedText(), ghostty_surface_has_selection(surface) {
+            var textStruct = ghostty_text_s()
+            if ghostty_surface_read_selection(surface, &textStruct) {
+                defer {
+                    ghostty_surface_free_text(surface, &textStruct)
+                }
+                let selectionLength: Int
+                if let textPtr = textStruct.text,
+                   let str = String(bytes: UnsafeRawBufferPointer(start: textPtr, count: Int(textStruct.text_len)), encoding: .utf8) {
+                    selectionLength = str.utf16.count
+                } else {
+                    selectionLength = 0
+                }
+                let fullSelectionRange = NSRange(location: 0, length: selectionLength)
+                let resolvedRange = range.location == NSNotFound
+                    ? fullSelectionRange
+                    : NSIntersectionRange(range, fullSelectionRange)
+                actualRange?.pointee = resolvedRange
+
+                let textHeight = CGFloat(surfaceConfig.fontSize > 0 ? surfaceConfig.fontSize : 14)
+                let logicalX = CGFloat(textStruct.tl_px_x)
+                let logicalY = bounds.height - CGFloat(textStruct.tl_px_y) - textHeight
+
+                let rectInView = NSRect(x: logicalX, y: logicalY, width: 100, height: textHeight)
+                let rectInWindow = self.convert(rectInView, to: nil)
+                return self.window?.convertToScreen(rectInWindow) ?? rectInWindow
+            }
+        }
+
+        // IME cursor point (already in view logical points, y-down from top of viewport).
         var x: Double = 0
         var y: Double = 0
         var w: Double = 0
         var h: Double = 0
         ghostty_surface_ime_point(surface, &x, &y, &w, &h)
-        
-        let logicalW = CGFloat(w) / scale
-        let logicalH = CGFloat(h) / scale
-        
-        // ghostty y-coordinate is y-down (from top of viewport)
-        let logicalX = CGFloat(x) / scale
-        let logicalY = bounds.height - (CGFloat(y) / scale) - logicalH
-        
+
+        if hasMarkedText() {
+            let fullMarked = markedRange()
+            actualRange?.pointee = range.location == NSNotFound
+                ? fullMarked
+                : NSIntersectionRange(range, fullMarked)
+        } else {
+            actualRange?.pointee = NSRange(location: 0, length: 0)
+        }
+
+        let logicalW = CGFloat(w)
+        let logicalH = max(CGFloat(h), CGFloat(surfaceConfig.fontSize > 0 ? surfaceConfig.fontSize : 14))
+        let logicalX = CGFloat(x)
+        // `ghostty_surface_ime_point` returns `y` at the bottom of the cursor cell (y-down).
+        let logicalY = bounds.height - CGFloat(y)
+
         let rectInView = NSRect(x: logicalX, y: logicalY, width: logicalW, height: logicalH)
-        
         let rectInWindow = self.convert(rectInView, to: nil)
-        let rectInScreen = self.window?.convertToScreen(rectInWindow) ?? .zero
-        return rectInScreen
+        return self.window?.convertToScreen(rectInWindow) ?? rectInWindow
     }
 }
