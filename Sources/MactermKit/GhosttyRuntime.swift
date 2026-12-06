@@ -335,6 +335,15 @@ internal enum OpenURLDecision: Equatable, Sendable {
     case revealInFinder(URL)
 }
 
+private func ghostty_close_surface_callback(
+    userdata: UnsafeMutableRawPointer?,
+    processAlive: Bool
+) {
+    guard let userdata, !processAlive else { return }
+    let targetSurfaceToken = UInt64(UInt(bitPattern: userdata))
+    dispatchTerminalEvent(.childExited(exitCode: 0), targetSurfaceToken: targetSurfaceToken)
+}
+
 /// Top-level C action callback (no actor isolation — may be invoked from
 /// Ghostty's app tick). Relevant actions are translated to a `Sendable`
 /// `GhosttyTerminalEvent` and delivered on the main thread; all other actions
@@ -579,7 +588,7 @@ public final class GhosttyRuntime {
         runtimeCfg.read_clipboard_cb = ghostty_read_clipboard_callback
         runtimeCfg.confirm_read_clipboard_cb = ghostty_confirm_read_clipboard_callback
         runtimeCfg.write_clipboard_cb = ghostty_write_clipboard_callback
-        runtimeCfg.close_surface_cb = { _, _ in }
+        runtimeCfg.close_surface_cb = ghostty_close_surface_callback
 
         if let cfg {
             self.app = ghostty_app_new(&runtimeCfg, cfg)
