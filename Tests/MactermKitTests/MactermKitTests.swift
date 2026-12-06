@@ -250,4 +250,26 @@ final class MactermKitTests: XCTestCase {
             GHOSTTY_ACTION_RELEASE
         )
     }
+
+    func testResizeDispatchStrategy() {
+        let oldSize = CGSize(width: 1200, height: 800)
+        let newSize = CGSize(width: 960, height: 800)
+
+        XCTAssertEqual(
+            GhosttySurfaceView.resizeDispatchStrategy(targetSize: .zero, lastReportedSize: oldSize, inLiveResize: false),
+            .none
+        )
+        XCTAssertEqual(
+            GhosttySurfaceView.resizeDispatchStrategy(targetSize: oldSize, lastReportedSize: oldSize, inLiveResize: false),
+            .none
+        )
+        XCTAssertEqual(
+            GhosttySurfaceView.resizeDispatchStrategy(targetSize: newSize, lastReportedSize: oldSize, inLiveResize: false),
+            .debounce
+        )
+        XCTAssertEqual(
+            GhosttySurfaceView.resizeDispatchStrategy(targetSize: newSize, lastReportedSize: oldSize, inLiveResize: true),
+            .throttle
+        )
+    }
 }

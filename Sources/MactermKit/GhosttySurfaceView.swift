@@ -136,8 +136,9 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     /// Safe to call multiple times; subsequent calls and `deinit` become no-ops for the surface.
     @MainActor
     public func tearDown() {
-        resizeThrottleWork?.cancel()
-        resizeThrottleWork = nil
+        resizeWork?.cancel()
+        resizeWork = nil
+        pendingDebouncedSize = .zero
         let surfaceToFree = surface
         let handleKey = surfaceToFree.map { Int(bitPattern: $0) }
         surface = nil
@@ -232,6 +233,14 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         super.viewDidChangeBackingProperties()
         updateContentScale()
         updateSurfaceSize()
+    }
+
+    override public func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        resizeWork?.cancel()
+        resizeWork = nil
+        pendingDebouncedSize = .zero
+        applySurfaceSizeNow()
     }
 
     override public func keyDown(with event: NSEvent) {
@@ -835,10 +844,28 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         ghostty_surface_set_content_scale(surface, xScale, yScale)
     }
 
+    internal enum ResizeDispatchStrategy: Equatable {
+        case none
+        case throttle
+        case debounce
+    }
+
+    nonisolated internal static func resizeDispatchStrategy(
+        targetSize: CGSize,
+        lastReportedSize: CGSize,
+        inLiveResize: Bool
+    ) -> ResizeDispatchStrategy {
+        guard targetSize.width > 0, targetSize.height > 0 else { return .none }
+        guard targetSize != lastReportedSize else { return .none }
+        return inLiveResize ? .throttle : .debounce
+    }
+
     private var lastReportedSize: CGSize = .zero
     private var lastResizeDispatchTime: CFTimeInterval = 0
-    private var resizeThrottleWork: DispatchWorkItem?
-    private static let resizeThrottleInterval: CFTimeInterval = 0.03
+    private var resizeWork: DispatchWorkItem?
+    private var pendingDebouncedSize: CGSize = .zero
+    private static let liveResizeThrottleInterval: CFTimeInterval = 0.03
+    private static let animatedResizeDebounceInterval: CFTimeInterval = 0.08
 
     private func applySurfaceSizeNow() {
         guard let surface = surface else { return }
@@ -846,6 +873,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         guard size.width > 0, size.height > 0 else { return }
         guard size != lastReportedSize else { return }
         lastReportedSize = size
+        pendingDebouncedSize = .zero
         lastResizeDispatchTime = CACurrentMediaTime()
         ghostty_surface_set_size(surface, UInt32(size.width), UInt32(size.height))
     }
@@ -853,32 +881,58 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     private func updateSurfaceSize() {
         guard surface != nil else { return }
         let size = convertToBacking(bounds.size)
-        guard size.width > 0, size.height > 0 else { return }
-        guard size != lastReportedSize else { return }
+        let inLiveResize = window?.inLiveResize ?? false
 
-        let now = CACurrentMediaTime()
-        let elapsed = now - lastResizeDispatchTime
-
-        // Leading-edge throttle: apply immediately when the throttle window has
-        // elapsed so continuous live window resizing updates smoothly without starving.
-        if elapsed >= Self.resizeThrottleInterval {
-            resizeThrottleWork?.cancel()
-            resizeThrottleWork = nil
-            applySurfaceSizeNow()
+        switch Self.resizeDispatchStrategy(
+            targetSize: size,
+            lastReportedSize: lastReportedSize,
+            inLiveResize: inLiveResize
+        ) {
+        case .none:
+            if size == lastReportedSize {
+                resizeWork?.cancel()
+                resizeWork = nil
+                pendingDebouncedSize = .zero
+            }
             return
-        }
 
-        // Trailing-edge delivery: keep the existing scheduled deadline rather than
-        // cancelling and pushing it out on every animation frame.
-        guard resizeThrottleWork == nil else { return }
-        let remaining = max(0.005, Self.resizeThrottleInterval - elapsed)
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.resizeThrottleWork = nil
-            self.applySurfaceSizeNow()
+        case .throttle:
+            pendingDebouncedSize = .zero
+            let now = CACurrentMediaTime()
+            let elapsed = now - lastResizeDispatchTime
+            if elapsed >= Self.liveResizeThrottleInterval {
+                resizeWork?.cancel()
+                resizeWork = nil
+                applySurfaceSizeNow()
+                return
+            }
+            guard resizeWork == nil else { return }
+            let remaining = max(0.005, Self.liveResizeThrottleInterval - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.resizeWork = nil
+                self.applySurfaceSizeNow()
+            }
+            resizeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+
+        case .debounce:
+            // Coalesce SwiftUI sidebar/.inspector() animations into a single SIGWINCH
+            // once the layout settles; skip rescheduling if the target size is identical.
+            if resizeWork != nil, pendingDebouncedSize == size {
+                return
+            }
+            resizeWork?.cancel()
+            pendingDebouncedSize = size
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.resizeWork = nil
+                self.pendingDebouncedSize = .zero
+                self.applySurfaceSizeNow()
+            }
+            resizeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.animatedResizeDebounceInterval, execute: work)
         }
-        resizeThrottleWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
     }
 
     /// Strips line breaks (`\r`, `\n`) and NUL (`\0`) from Ghostty config values to
