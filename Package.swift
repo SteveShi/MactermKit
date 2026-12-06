@@ -8,29 +8,25 @@ let package = Package(
     ],
     products: [
         .library(
-            name: "MactermKit",
-            targets: ["MactermKit"]
+  name: "MactermKit",
+  targets: ["MactermKit"]
         )
+    ],
+    dependencies: [
+        .package(url: "https://github.com/Lakr233/MSDisplayLink.git", from: "2.1.0")
     ],
     targets: [
         .target(
-            name: "MactermKit",
-            dependencies: [
-                "MactermKitCore"
-            ],
-            linkerSettings: [
-                .linkedLibrary("c++"),
-                .linkedFramework("Carbon")
-            ]
+  name: "MactermKit",
+  dependencies: [
+      "MactermKitCore",
+      .product(name: "MSDisplayLink", package: "MSDisplayLink")
+  ]
         ),
         .binaryTarget(
-            name: "MactermKitCore",
-            url: "https://github.com/SteveShi/MactermKit/releases/download/v1.0.34/MactermKitCore.xcframework.zip",
-            checksum: "c84f01969e9c379433dbfae53c8a38052c5eeb2f6257b58685adadfd9e06a333"
-        ),
-        .testTarget(
-            name: "MactermKitTests",
-            dependencies: ["MactermKit"]
+  name: "MactermKitCore",
+  url: "https://github.com/SteveShi/MactermKit/releases/download/v1.0.38/MactermKitCore.xcframework.zip",
+  checksum: "eb42c80901ad8ce493622e11e1c783cccbe09988c844f4279a39e2e369e7bebe"
         )
     ]
 )
