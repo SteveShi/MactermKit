@@ -29,8 +29,8 @@ let package = Package(
         ),
         .binaryTarget(
             name: "MactermKitCore",
-            url: "https://github.com/SteveShi/MactermKit/releases/download/v1.0.38/MactermKitCore.xcframework.zip",
-            checksum: "eb42c80901ad8ce493622e11e1c783cccbe09988c844f4279a39e2e369e7bebe"
+            url: "https://github.com/SteveShi/MactermKit/releases/download/v1.0.40/MactermKitCore.xcframework.zip",
+            checksum: "0aa39ecc0bd2e4541e0cdb88c73722e3333593ca6756d6262ebd7aa457731c1f"
         ),
         .testTarget(
             name: "MactermKitTests",
