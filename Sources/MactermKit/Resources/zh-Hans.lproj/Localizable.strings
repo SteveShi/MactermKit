@@ -1,0 +1,13 @@
+"A command-line program" = "某个命令行程序";
+"Unsafe Paste Warning" = "不安全粘贴警告";
+"The text you are pasting contains newlines or carriage returns that may execute commands immediately. Do you want to paste anyway?" = "待粘贴文本包含换行符或回车符，可能触发命令自动执行。是否仍然粘贴？";
+"Paste" = "粘贴";
+"Cancel" = "取消";
+"Clipboard Write Request" = "剪贴板写入请求";
+"%@ is requesting to write to your clipboard.\n\n%@" = "%@ 请求写入剪贴板。\n\n%@";
+"%@ is requesting to write to your clipboard. Do you want to allow this?" = "%@ 请求写入剪贴板。是否允许？";
+"Allow" = "允许";
+"Deny" = "拒绝";
+"Clipboard Access Request" = "剪贴板读取请求";
+"%@ is requesting to inspect the formats on your clipboard. Do you want to allow this?" = "%@ 请求读取剪贴板格式列表。是否允许？";
+"%@ is requesting to read your clipboard. Do you want to allow this?" = "%@ 请求读取剪贴板内容。是否允许？";

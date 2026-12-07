@@ -16,8 +16,8 @@
 4. **进程与 TTY 内省**：完整暴露 PTY 根 Shell 进程 PID (`processID` / `ptyPID`)、当前前台运行的子进程 PID (`foregroundProcessID`) 以及绑定的 TTY 设备节点名称 (`ttyName`)。
 5. **安全括号粘贴 (Bracketed Paste)**：通过 `pasteText(_:)` 接入 Ghostty 核心粘贴管线，自动支持括号粘贴、Kitty 粘贴模式与包含换行的安全性拦截。
 6. **动态鼠标手势与链接悬停**：将 Ghostty 语义化鼠标光标映射至 AppKit `NSCursor`，并实时分发超链接悬停与离开事件 (`hoverLink`)。
-7. **硬件高刷渲染同步**：集成 `MSDisplayLink`，当 Ghostty 触发 Wakeup 重绘请求时，延迟到屏幕垂直同步信号（VSYNC，如 120Hz）触发渲染，消除无意义的空转，大幅度降低 CPU 开销。
-8. **配色主题集成与外观切换**：内置 Dracula, GitHub Dark, GitHub Light, Gruvbox Dark, Doom One 等精美主题，支持运行时动态热切换与明暗外观设置 (`setColorScheme(isDark:)`)。
+7. **合并主循环重绘调度**：通过 `OSAllocatedUnfairLock` 在 `GhosttyRuntime.scheduleTick()` 中合并后台 wakeup 请求，避免无意义空转与主线程拥塞。
+8. **配色主题模型与外观切换**：提供 `GhosttyThemeDefinition`（内置 `gitHub_Dark`、`gitHub_Light` 预设），支持明暗外观设置 (`setColorScheme(isDark:)`)。
 9. **Swift 6 并发安全**：全模块严格遵循 Swift 6 Concurrency 安全隔离规范，使用 `@MainActor` 隔离 UI 状态，消除数据竞争。
 
 ---
@@ -45,7 +45,7 @@ dependencies: [
 
 ```swift
 @MainActor
-public final class GhosttyRuntime: DisplayLinkDelegate {
+public final class GhosttyRuntime {
     /// 单例获取运行时
     public static let shared: GhosttyRuntime
     
@@ -101,9 +101,9 @@ public class GhosttySurfaceView: NSView, NSTextInputClient {
     
     /// 构造方法
     public init(runtime: GhosttyRuntime = .shared, config: GhosttySurfaceConfiguration = GhosttySurfaceConfiguration())
-    
-    /// 运行时动态应用新主题（热切换配色）
-    public func applyTheme(_ theme: GhosttyThemeDefinition)
+
+    /// 重置终端模拟器状态
+    public func resetTerminal()
 
     /// 使用 Ghostty 原生管线粘贴文本（支持括号粘贴与安全防护）
     public func pasteText(_ text: String)
@@ -139,8 +139,8 @@ public struct GhosttySurfaceConfiguration: Sendable {
 }
 ```
 
-### 4. `GhosttyThemeDefinition` & `GhosttyThemeCatalog`
-配色主题定义和配色库检索层。
+### 4. `GhosttyThemeDefinition`
+配色主题模型，内置 `gitHub_Dark` 与 `gitHub_Light` 预设。
 
 ```swift
 public struct GhosttyThemeDefinition: Sendable, Hashable, Identifiable {
@@ -156,17 +156,6 @@ public struct GhosttyThemeDefinition: Sendable, Hashable, Identifiable {
     /// 判断是否是暗色系主题
     public var isDark: Bool { get }
 }
-
-public enum GhosttyThemeCatalog {
-    /// 内置的精选主题集
-    public static let allThemes: [GhosttyThemeDefinition]
-    
-    /// 查找指定名称的主题
-    public static func theme(named name: String) -> GhosttyThemeDefinition?
-    
-    /// 模糊搜索主题
-    public static func search(_ query: String) -> [GhosttyThemeDefinition]
-}
 ```
 
 ---
@@ -177,7 +166,7 @@ public enum GhosttyThemeCatalog {
 
 ```swift
 import SwiftUI
-import libghostty_swift
+import MactermKit
 
 // 1. 初始化终端配置
 var config = GhosttySurfaceConfiguration()
@@ -187,9 +176,4 @@ config.command = "/usr/bin/ssh steve@192.168.1.1"
 
 // 2. 创建 Surface 视图
 let terminalView = GhosttySurfaceView(config: config)
-
-// 3. 热切换主题配色
-if let dracula = GhosttyThemeCatalog.theme(named: "Dracula") {
-    terminalView.applyTheme(dracula)
-}
 ```

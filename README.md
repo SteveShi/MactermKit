@@ -16,8 +16,8 @@ It decouples the native terminal simulation implementation, providing smooth ren
 4. **Process & TTY Introspection**: Exposes the root shell process ID (`processID` / `ptyPID`), the active foreground subshell PID (`foregroundProcessID`), and the assigned TTY device node (`ttyName`).
 5. **Bracketed Paste & Safety Protection**: Provides `pasteText(_:)` utilizing Ghostty's core paste pipeline (bracketed paste, Kitty paste modes, and safety checks against unexpected returns).
 6. **Dynamic Cursor Shapes & Link Hover**: Maps Ghostty's semantic mouse shapes to AppKit `NSCursor`, with real-time hover notifications for hyperlinks (`hoverLink`).
-7. **Hardware High-Refresh-Rate Sync**: Integrates `MSDisplayLink`. When Ghostty triggers a Wakeup draw request, it defers rendering to coordinate with the vertical sync signal of the screen (VSYNC, e.g., 120Hz), eliminating useless CPU spin cycles and significantly reducing CPU overhead.
-8. **Color Theme Integration & Dark Mode**: Pre-packaged with beautiful themes (Dracula, GitHub Dark/Light, Gruvbox, Doom One). Supports runtime theme switching and explicit system appearance adjustments (`setColorScheme(isDark:)`).
+7. **Coalesced Main-Run-Loop Rendering**: Uses `OSAllocatedUnfairLock` in `GhosttyRuntime.scheduleTick()` to coalesce background wakeup bursts onto the main thread, avoiding redundant ticks.
+8. **Color Theme Model & Dark Mode**: Exposes `GhosttyThemeDefinition` (with `gitHub_Dark` and `gitHub_Light` presets) and supports explicit system appearance adjustments (`setColorScheme(isDark:)`).
 9. **Swift 6 Concurrency Safety**: The entire module strictly follows the Swift 6 Concurrency safety specifications, using `@MainActor` to isolate UI state and eliminate data races.
 
 ---
@@ -45,7 +45,7 @@ Global terminal environment runtime manager. Handles Ghostty initialization, con
 
 ```swift
 @MainActor
-public final class GhosttyRuntime: DisplayLinkDelegate {
+public final class GhosttyRuntime {
     /// Singleton access
     public static let shared: GhosttyRuntime
     
@@ -101,9 +101,9 @@ public class GhosttySurfaceView: NSView, NSTextInputClient {
     
     /// View constructor
     public init(runtime: GhosttyRuntime = .shared, config: GhosttySurfaceConfiguration = GhosttySurfaceConfiguration())
-    
-    /// Applies a theme at runtime (dynamic hot-swap)
-    public func applyTheme(_ theme: GhosttyThemeDefinition)
+
+    /// Resets the terminal emulator state
+    public func resetTerminal()
 
     /// Pastes text using Ghostty's bracketed paste and safety protections
     public func pasteText(_ text: String)
@@ -139,8 +139,8 @@ public struct GhosttySurfaceConfiguration: Sendable {
 }
 ```
 
-### 4. `GhosttyThemeDefinition` & `GhosttyThemeCatalog`
-Theme models and catalog retrieval APIs.
+### 4. `GhosttyThemeDefinition`
+Theme model with `gitHub_Dark` and `gitHub_Light` presets.
 
 ```swift
 public struct GhosttyThemeDefinition: Sendable, Hashable, Identifiable {
@@ -156,17 +156,6 @@ public struct GhosttyThemeDefinition: Sendable, Hashable, Identifiable {
     /// True if the theme background indicates a dark palette
     public var isDark: Bool { get }
 }
-
-public enum GhosttyThemeCatalog {
-    /// Array of statically pre-defined themes
-    public static let allThemes: [GhosttyThemeDefinition]
-    
-    /// Find theme matching exact name (case-insensitive)
-    public static func theme(named name: String) -> GhosttyThemeDefinition?
-    
-    /// Search themes by matching query substring
-    public static func search(_ query: String) -> [GhosttyThemeDefinition]
-}
 ```
 
 ---
@@ -177,7 +166,7 @@ public enum GhosttyThemeCatalog {
 
 ```swift
 import SwiftUI
-import libghostty_swift
+import MactermKit
 
 // 1. Set up terminal configurations
 var config = GhosttySurfaceConfiguration()
@@ -187,9 +176,4 @@ config.command = "/usr/bin/ssh steve@192.168.1.1"
 
 // 2. Instantiate Surface View
 let terminalView = GhosttySurfaceView(config: config)
-
-// 3. Hot-swap color theme
-if let dracula = GhosttyThemeCatalog.theme(named: "Dracula") {
-    terminalView.applyTheme(dracula)
-}
 ```

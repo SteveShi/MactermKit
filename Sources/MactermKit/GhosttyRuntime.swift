@@ -26,7 +26,7 @@ private func getPasteboardString() -> String? {
         return text
     }
     if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty {
-        return urls.map { $0.path }.joined(separator: " ")
+        return urls.map { $0.isFileURL ? $0.path : $0.absoluteString }.joined(separator: " ")
     }
     return nil
 }
@@ -48,37 +48,49 @@ private func completeClipboardRequest(
     }
     let availPtrs: [UnsafePointer<CChar>?] = availableCStrings.map { $0.map { UnsafePointer($0) } }
 
-    let nsDatas = contents.map { $0.data as NSData }
-    let mimeCStrings = contents.map { strdup($0.mime) }
+    var nsDatas: [NSData] = []
+    var mimeCStrings: [UnsafeMutablePointer<CChar>?] = []
     defer {
         for ptr in mimeCStrings {
             if let ptr { free(ptr) }
         }
     }
 
-    var cContents: [ghostty_clipboard_content_s] = []
-    for (i, item) in contents.enumerated() {
-        let mimePtr = mimeCStrings[i]
-        let nsData = nsDatas[i]
-        let bytesPtr = nsData.bytes.assumingMemoryBound(to: CChar.self)
-        cContents.append(ghostty_clipboard_content_s(
-            mime: mimePtr,
-            data: bytesPtr,
-            len: item.data.count
-        ))
-    }
+    var emptyByte: CChar = 0
+    withUnsafePointer(to: &emptyByte) { emptyPtr in
+        var cContents: [ghostty_clipboard_content_s] = []
+        for item in contents {
+            guard let mimePtr = strdup(item.mime) else { continue }
+            mimeCStrings.append(mimePtr)
+            let bytesPtr: UnsafePointer<CChar>
+            if item.data.isEmpty {
+                bytesPtr = emptyPtr
+            } else {
+                let nsData = item.data as NSData
+                nsDatas.append(nsData)
+                bytesPtr = nsData.bytes.assumingMemoryBound(to: CChar.self)
+            }
+            cContents.append(ghostty_clipboard_content_s(
+                mime: mimePtr,
+                data: bytesPtr,
+                len: item.data.count
+            ))
+        }
 
-    cContents.withUnsafeBufferPointer { cContentsBuf in
-        availPtrs.withUnsafeBufferPointer { availBuf in
-            var complete = ghostty_clipboard_complete_s(
-                contents: cContentsBuf.isEmpty ? nil : cContentsBuf.baseAddress,
-                contents_len: cContentsBuf.count,
-                available: availBuf.isEmpty ? nil : availBuf.baseAddress,
-                available_len: availBuf.count,
-                confirmed: confirmed,
-                remember: remember
-            )
-            ghostty_surface_complete_clipboard_request(surface, &complete, statePtr)
+        withExtendedLifetime(nsDatas) {
+            cContents.withUnsafeBufferPointer { cContentsBuf in
+                availPtrs.withUnsafeBufferPointer { availBuf in
+                    var complete = ghostty_clipboard_complete_s(
+                        contents: cContentsBuf.isEmpty ? nil : cContentsBuf.baseAddress,
+                        contents_len: cContentsBuf.count,
+                        available: availBuf.isEmpty ? nil : availBuf.baseAddress,
+                        available_len: availBuf.count,
+                        confirmed: confirmed,
+                        remember: remember
+                    )
+                    ghostty_surface_complete_clipboard_request(surface, &complete, statePtr)
+                }
+            }
         }
     }
 }
@@ -197,10 +209,21 @@ private func ghostty_write_clipboard_callback(
     var pngDataToCopy: Data? = nil
     var mimeTypes: [String] = []
 
+    var didReceiveClearText = false
+
     for i in 0..<contentLen {
         let item = content[i]
-        guard let dataPtr = item.data, item.len > 0, item.len <= maxClipboardItemBytes else { continue }
+        guard item.len >= 0, item.len <= maxClipboardItemBytes else { continue }
         let mime = item.mime.map { String(cString: $0) } ?? "text/plain"
+        if item.len == 0 {
+            if (mime == "text/plain" || mime.hasPrefix("text/plain;")) && !didReceiveClearText {
+                didReceiveClearText = true
+                textToCopy = ""
+                mimeTypes.append("text/plain")
+            }
+            continue
+        }
+        guard let dataPtr = item.data else { continue }
         let data = Data(bytes: dataPtr, count: item.len)
         if mime == "text/html" {
             if htmlDataToCopy == nil {
@@ -335,12 +358,16 @@ internal enum OpenURLDecision: Equatable, Sendable {
     case revealInFinder(URL)
 }
 
+private let emittedChildExitLock = OSAllocatedUnfairLock(initialState: Set<UInt64>())
+
 private func ghostty_close_surface_callback(
     userdata: UnsafeMutableRawPointer?,
     processAlive: Bool
 ) {
     guard let userdata, !processAlive else { return }
     let targetSurfaceToken = UInt64(UInt(bitPattern: userdata))
+    let alreadyEmitted = emittedChildExitLock.withLock { $0.contains(targetSurfaceToken) }
+    guard !alreadyEmitted else { return }
     dispatchTerminalEvent(.childExited(exitCode: 0), targetSurfaceToken: targetSurfaceToken)
 }
 
@@ -375,6 +402,9 @@ private func ghostty_action_callback(
         return true
 
     case GHOSTTY_ACTION_SHOW_CHILD_EXITED:
+        if let targetSurfaceToken {
+            emittedChildExitLock.withLock { _ = $0.insert(targetSurfaceToken) }
+        }
         let event = GhosttyTerminalEvent.childExited(exitCode: action.action.child_exited.exit_code)
         dispatchTerminalEvent(event, targetSurfaceToken: targetSurfaceToken)
         return true
@@ -505,13 +535,13 @@ private final class WeakSurfaceView: @unchecked Sendable {
 
 private struct SurfaceRegistryState: @unchecked Sendable {
     var viewsByToken: [UInt64: WeakSurfaceView] = [:]
-    var tokensByHandle: [Int: UInt64] = [:]
     var nextToken: UInt64 = 1
 }
 
 @MainActor
 public final class GhosttyRuntime {
     public static let shared = GhosttyRuntime()
+    nonisolated internal static var resourceBundle: Bundle { Bundle.module }
 
     /// Maximum total bytes served to a terminal program per clipboard read request (4 MiB).
     nonisolated internal static let maxClipboardReadBytes = 4 * 1024 * 1024
@@ -714,7 +744,13 @@ public final class GhosttyRuntime {
         }
 
         switch scheme {
-        case "http", "https", "mailto":
+        case "http", "https":
+            guard let host = url.host, !host.isEmpty else {
+                return .reject
+            }
+            return .openExternal(url, isOSC8: kind == GHOSTTY_ACTION_OPEN_URL_KIND_OSC8)
+
+        case "mailto":
             return .openExternal(url, isOSC8: kind == GHOSTTY_ACTION_OPEN_URL_KIND_OSC8)
 
         case "file":
@@ -792,35 +828,31 @@ public final class GhosttyRuntime {
         }
     }
 
-    func registerSurfaceView(_ view: GhosttySurfaceView, token: UInt64, handle: ghostty_surface_t) {
-        let handleKey = Int(bitPattern: handle)
+    func registerSurfaceView(_ view: GhosttySurfaceView, token: UInt64) {
         let weakRef = WeakSurfaceView(view)
         registryLock.withLock { state in
             state.viewsByToken[token] = weakRef
-            state.tokensByHandle[handleKey] = token
         }
     }
 
-    nonisolated func unregisterSurfaceView(token: UInt64, handleKey: Int? = nil) {
+    nonisolated func unregisterSurfaceView(token: UInt64) {
         registryLock.withLock { state in
             state.viewsByToken.removeValue(forKey: token)
-            if let handleKey, state.tokensByHandle[handleKey] == token {
-                state.tokensByHandle.removeValue(forKey: handleKey)
-            }
         }
+        emittedChildExitLock.withLock { _ = $0.remove(token) }
+    }
+
+    nonisolated func recordShowChildExited(token: UInt64) {
+        emittedChildExitLock.withLock { _ = $0.insert(token) }
+    }
+
+    nonisolated func shouldEmitCloseSurfaceChildExit(token: UInt64) -> Bool {
+        emittedChildExitLock.withLock { !$0.contains(token) }
     }
 
     func surfaceView(forToken token: UInt64) -> GhosttySurfaceView? {
         let weakRef = registryLock.withLock { state in
             state.viewsByToken[token]
-        }
-        return weakRef?.value
-    }
-
-    func surfaceView(forHandleKey handleKey: Int) -> GhosttySurfaceView? {
-        let weakRef = registryLock.withLock { state -> WeakSurfaceView? in
-            guard let token = state.tokensByHandle[handleKey] else { return nil }
-            return state.viewsByToken[token]
         }
         return weakRef?.value
     }
@@ -846,25 +878,32 @@ public final class GhosttyRuntime {
 
         let pasteboard = NSPasteboard.general
         var servedContents: [(mime: String, data: Data)] = []
+        var servedMimes: Set<String> = []
         var totalServedBytes = 0
 
         for mime in requestedMimes {
             let item: (mime: String, data: Data)?
             if mime == "text/html" {
-                if let data = pasteboard.data(forType: .html) {
+                if !servedMimes.contains("text/html"), let data = pasteboard.data(forType: .html) {
                     item = (mime: "text/html", data: data)
                 } else {
                     item = nil
                 }
             } else if mime == "text/plain" || mime.hasPrefix("text/") {
-                if let text = getPasteboardString(), let data = text.data(using: .utf8) {
+                if !servedMimes.contains("text/plain"), let text = getPasteboardString(), let data = text.data(using: .utf8) {
                     item = (mime: "text/plain", data: data)
                 } else {
                     item = nil
                 }
             } else if mime == "image/png" {
-                if let data = pasteboard.data(forType: .png) {
+                if !servedMimes.contains("image/png"), let data = pasteboard.data(forType: .png) {
                     item = (mime: "image/png", data: data)
+                } else {
+                    item = nil
+                }
+            } else if mime == "image/tiff" {
+                if !servedMimes.contains("image/tiff"), let data = pasteboard.data(forType: .tiff) {
+                    item = (mime: "image/tiff", data: data)
                 } else {
                     item = nil
                 }
@@ -876,6 +915,7 @@ public final class GhosttyRuntime {
                item.data.count <= Self.maxClipboardReadBytes,
                totalServedBytes + item.data.count <= Self.maxClipboardReadBytes {
                 servedContents.append(item)
+                servedMimes.insert(item.mime)
                 totalServedBytes += item.data.count
             }
         }
@@ -930,60 +970,61 @@ public final class GhosttyRuntime {
         defer { isShowingClipboardAlert = false }
 
         let safeProgramName = Self.sanitizeDisplayText(programName, maxLength: 64)
-            ?? NSLocalizedString("A command-line program", comment: "")
+            ?? NSLocalizedString("A command-line program", bundle: .module, comment: "")
 
         let alert = NSAlert()
         switch requestKind {
         case GHOSTTY_CLIPBOARD_REQUEST_PASTE:
-            alert.messageText = NSLocalizedString("Unsafe Paste Warning", comment: "")
+            alert.messageText = NSLocalizedString("Unsafe Paste Warning", bundle: .module, comment: "")
             alert.informativeText = NSLocalizedString(
                 "The text you are pasting contains newlines or carriage returns that may execute commands immediately. Do you want to paste anyway?",
+                bundle: .module,
                 comment: ""
             )
-            let pasteBtn = alert.addButton(withTitle: NSLocalizedString("Paste", comment: ""))
-            let cancelBtn = alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+            let pasteBtn = alert.addButton(withTitle: NSLocalizedString("Paste", bundle: .module, comment: ""))
+            let cancelBtn = alert.addButton(withTitle: NSLocalizedString("Cancel", bundle: .module, comment: ""))
             pasteBtn.keyEquivalent = ""
             cancelBtn.keyEquivalent = "\r"
 
         case GHOSTTY_CLIPBOARD_REQUEST_KITTY_WRITE, GHOSTTY_CLIPBOARD_REQUEST_OSC_52_WRITE:
-            alert.messageText = NSLocalizedString("Clipboard Write Request", comment: "")
+            alert.messageText = NSLocalizedString("Clipboard Write Request", bundle: .module, comment: "")
             let preview = Self.clipboardWritePreview(from: copiedContents)
             if let preview {
                 alert.informativeText = String(
-                    format: NSLocalizedString("%@ is requesting to write to your clipboard.\n\n%@", comment: ""),
+                    format: NSLocalizedString("%@ is requesting to write to your clipboard.\n\n%@", bundle: .module, comment: ""),
                     safeProgramName,
                     preview
                 )
             } else {
                 alert.informativeText = String(
-                    format: NSLocalizedString("%@ is requesting to write to your clipboard. Do you want to allow this?", comment: ""),
+                    format: NSLocalizedString("%@ is requesting to write to your clipboard. Do you want to allow this?", bundle: .module, comment: ""),
                     safeProgramName
                 )
             }
-            let allowBtn = alert.addButton(withTitle: NSLocalizedString("Allow", comment: ""))
-            let denyBtn = alert.addButton(withTitle: NSLocalizedString("Deny", comment: ""))
+            let allowBtn = alert.addButton(withTitle: NSLocalizedString("Allow", bundle: .module, comment: ""))
+            let denyBtn = alert.addButton(withTitle: NSLocalizedString("Deny", bundle: .module, comment: ""))
             allowBtn.keyEquivalent = ""
             denyBtn.keyEquivalent = "\r"
 
         case GHOSTTY_CLIPBOARD_REQUEST_LIST:
-            alert.messageText = NSLocalizedString("Clipboard Access Request", comment: "")
+            alert.messageText = NSLocalizedString("Clipboard Access Request", bundle: .module, comment: "")
             alert.informativeText = String(
-                format: NSLocalizedString("%@ is requesting to inspect the formats on your clipboard. Do you want to allow this?", comment: ""),
+                format: NSLocalizedString("%@ is requesting to inspect the formats on your clipboard. Do you want to allow this?", bundle: .module, comment: ""),
                 safeProgramName
             )
-            let allowBtn = alert.addButton(withTitle: NSLocalizedString("Allow", comment: ""))
-            let denyBtn = alert.addButton(withTitle: NSLocalizedString("Deny", comment: ""))
+            let allowBtn = alert.addButton(withTitle: NSLocalizedString("Allow", bundle: .module, comment: ""))
+            let denyBtn = alert.addButton(withTitle: NSLocalizedString("Deny", bundle: .module, comment: ""))
             allowBtn.keyEquivalent = ""
             denyBtn.keyEquivalent = "\r"
 
         default:
-            alert.messageText = NSLocalizedString("Clipboard Access Request", comment: "")
+            alert.messageText = NSLocalizedString("Clipboard Access Request", bundle: .module, comment: "")
             alert.informativeText = String(
-                format: NSLocalizedString("%@ is requesting to read your clipboard. Do you want to allow this?", comment: ""),
+                format: NSLocalizedString("%@ is requesting to read your clipboard. Do you want to allow this?", bundle: .module, comment: ""),
                 safeProgramName
             )
-            let allowBtn = alert.addButton(withTitle: NSLocalizedString("Allow", comment: ""))
-            let denyBtn = alert.addButton(withTitle: NSLocalizedString("Deny", comment: ""))
+            let allowBtn = alert.addButton(withTitle: NSLocalizedString("Allow", bundle: .module, comment: ""))
+            let denyBtn = alert.addButton(withTitle: NSLocalizedString("Deny", bundle: .module, comment: ""))
             allowBtn.keyEquivalent = ""
             denyBtn.keyEquivalent = "\r"
         }
@@ -999,21 +1040,10 @@ public final class GhosttyRuntime {
         }
 
         if response == .alertFirstButtonReturn {
-            var finalContents = copiedContents
-            let isWriteOrList = requestKind == GHOSTTY_CLIPBOARD_REQUEST_KITTY_WRITE
-                || requestKind == GHOSTTY_CLIPBOARD_REQUEST_OSC_52_WRITE
-                || requestKind == GHOSTTY_CLIPBOARD_REQUEST_LIST
-            if !isWriteOrList, finalContents.isEmpty {
-                if let text = getPasteboardString(),
-                   let data = text.data(using: .utf8),
-                   data.count <= Self.maxClipboardReadBytes {
-                    finalContents = [(mime: "text/plain", data: data)]
-                }
-            }
             completeClipboardRequest(
                 surface: liveSurface,
                 statePtr: statePtr,
-                contents: finalContents,
+                contents: copiedContents,
                 available: copiedAvailable,
                 confirmed: true,
                 // Never silently grant persistent clipboard access across future requests.

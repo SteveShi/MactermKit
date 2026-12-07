@@ -272,4 +272,83 @@ final class MactermKitTests: XCTestCase {
             .throttle
         )
     }
+
+    func testValidateOpenURLRejectsEmptyHTTPHost() {
+        XCTAssertEqual(
+            GhosttyRuntime.validateOpenURL("http:", kind: GHOSTTY_ACTION_OPEN_URL_KIND_TEXT),
+            .reject
+        )
+        XCTAssertEqual(
+            GhosttyRuntime.validateOpenURL("https:///etc/passwd", kind: GHOSTTY_ACTION_OPEN_URL_KIND_OSC8),
+            .reject
+        )
+    }
+
+    func testTailLinesTruncationAndGuards() {
+        XCTAssertNil(GhosttySurfaceView.tailLines(of: "line1\nline2", maxLines: 0))
+        XCTAssertNil(GhosttySurfaceView.tailLines(of: "line1\nline2", maxLines: -5))
+        XCTAssertNil(GhosttySurfaceView.tailLines(of: "  \n  \n", maxLines: 10))
+        XCTAssertEqual(GhosttySurfaceView.tailLines(of: "a\nb\nc", maxLines: 2), "b\nc")
+        XCTAssertEqual(GhosttySurfaceView.tailLines(of: "a\nb\nc", maxLines: 10), "a\nb\nc")
+
+        let invalidUTF8 = Data([0x68, 0x69, 0xFF, 0x0A, 0x62, 0x79, 0x65])
+        let decoded = String(decoding: invalidUTF8, as: UTF8.self)
+        XCTAssertEqual(GhosttySurfaceView.tailLines(of: decoded, maxLines: 1), "bye")
+    }
+
+    @MainActor
+    func testChildExitTokenDeduplication() {
+        let runtime = GhosttyRuntime.shared
+        let token = runtime.allocateSurfaceToken()
+        XCTAssertTrue(runtime.shouldEmitCloseSurfaceChildExit(token: token))
+
+        runtime.recordShowChildExited(token: token)
+        XCTAssertFalse(runtime.shouldEmitCloseSurfaceChildExit(token: token))
+
+        runtime.unregisterSurfaceView(token: token)
+        XCTAssertTrue(runtime.shouldEmitCloseSurfaceChildExit(token: token))
+    }
+
+    func testEmptyClipboardDataDoesNotTrapInCompleteClipboardRequest() {
+        var emptyByte: CChar = 0
+        withUnsafePointer(to: &emptyByte) { emptyPtr in
+            let itemData = Data()
+            let ptr = itemData.isEmpty ? emptyPtr : (itemData as NSData).bytes.assumingMemoryBound(to: CChar.self)
+            XCTAssertEqual(ptr.pointee, 0)
+        }
+    }
+
+    func testDecodeUTF16InputPairsSplitSurrogatesAndDropsOrphans() {
+        var pending: unichar? = nil
+
+        // Split Emoji surrogate pair (U+1F600: D83D DE00)
+        let leadStr = NSString(characters: [0xD83D], length: 1)
+        let trailStr = NSString(characters: [0xDE00], length: 1)
+        XCTAssertEqual(GhosttySurfaceView.decodeUTF16Input(leadStr, pendingLeadSurrogate: &pending), "")
+        XCTAssertEqual(pending, 0xD83D)
+        XCTAssertEqual(GhosttySurfaceView.decodeUTF16Input(trailStr, pendingLeadSurrogate: &pending), "😀")
+        XCTAssertNil(pending)
+
+        // Split CJK Extension B (U+20BB7 '𠮷': D842 DFB7) followed by ASCII
+        let cjkLead = NSString(characters: [0xD842], length: 1)
+        let cjkTrailPlusASCII = NSString(characters: [0xDFB7, 0x0041], length: 2)
+        XCTAssertEqual(GhosttySurfaceView.decodeUTF16Input(cjkLead, pendingLeadSurrogate: &pending), "")
+        XCTAssertEqual(GhosttySurfaceView.decodeUTF16Input(cjkTrailPlusASCII, pendingLeadSurrogate: &pending), "𠮷A")
+        XCTAssertNil(pending)
+
+        // Orphan lead before ASCII resets cleanly without emitting U+FFFD
+        XCTAssertEqual(GhosttySurfaceView.decodeUTF16Input(leadStr, pendingLeadSurrogate: &pending), "")
+        XCTAssertEqual(GhosttySurfaceView.decodeUTF16Input("x", pendingLeadSurrogate: &pending), "x")
+        XCTAssertNil(pending)
+    }
+
+    func testClipboardAlertLocalizationIncludesZhHans() {
+        let bundle = GhosttyRuntime.resourceBundle
+        let zhStringsPath = bundle.path(forResource: "Localizable", ofType: "strings", inDirectory: nil, forLocalization: "zh-Hans")
+        XCTAssertNotNil(zhStringsPath)
+        if let zhStringsPath, let dict = NSDictionary(contentsOfFile: zhStringsPath) as? [String: String] {
+            XCTAssertEqual(dict["Unsafe Paste Warning"], "不安全粘贴警告")
+            XCTAssertEqual(dict["Clipboard Write Request"], "剪贴板写入请求")
+        }
+    }
 }

@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "MactermKit",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v15)
     ],
@@ -17,6 +18,9 @@ let package = Package(
             name: "MactermKit",
             dependencies: [
                 "MactermKitCore"
+            ],
+            resources: [
+                .process("Resources")
             ],
             linkerSettings: [
                 .linkedLibrary("c++"),

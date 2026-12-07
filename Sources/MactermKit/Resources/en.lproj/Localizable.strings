@@ -1,0 +1,13 @@
+"A command-line program" = "A command-line program";
+"Unsafe Paste Warning" = "Unsafe Paste Warning";
+"The text you are pasting contains newlines or carriage returns that may execute commands immediately. Do you want to paste anyway?" = "The text you are pasting contains newlines or carriage returns that may execute commands immediately. Do you want to paste anyway?";
+"Paste" = "Paste";
+"Cancel" = "Cancel";
+"Clipboard Write Request" = "Clipboard Write Request";
+"%@ is requesting to write to your clipboard.\n\n%@" = "%@ is requesting to write to your clipboard.\n\n%@";
+"%@ is requesting to write to your clipboard. Do you want to allow this?" = "%@ is requesting to write to your clipboard. Do you want to allow this?";
+"Allow" = "Allow";
+"Deny" = "Deny";
+"Clipboard Access Request" = "Clipboard Access Request";
+"%@ is requesting to inspect the formats on your clipboard. Do you want to allow this?" = "%@ is requesting to inspect the formats on your clipboard. Do you want to allow this?";
+"%@ is requesting to read your clipboard. Do you want to allow this?" = "%@ is requesting to read your clipboard. Do you want to allow this?";

@@ -19,14 +19,17 @@ echo "Checking out Ghostty version $VERSION..."
 git -C "$SRC" checkout "$VERSION"
 
 # Apply MactermKit-specific patches (e.g. ghostty_surface_pid for exposing
-# the PTY child pid). Idempotent: skipped if already applied.
+# the PTY child pid). Idempotent: exits non-zero if patch fails on a new Ghostty tag.
 PATCH_FILE="$ROOT/scripts/ghostty_surface_pid.patch"
 if [[ -f "$PATCH_FILE" ]]; then
   if git -C "$SRC" apply --check "$PATCH_FILE" 2>/dev/null; then
     git -C "$SRC" apply "$PATCH_FILE"
     echo "Applied patch: $PATCH_FILE"
+  elif git -C "$SRC" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
+    echo "Patch already applied: $PATCH_FILE"
   else
-    echo "Patch not applicable (already applied or version mismatch), skipping"
+    echo "ERROR: Patch $PATCH_FILE does not apply cleanly to Ghostty $VERSION" >&2
+    exit 1
   fi
 fi
 

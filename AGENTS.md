@@ -8,7 +8,6 @@ This file provides operational guidance to AI coding agents (Antigravity, Cursor
 
 The package targets **macOS 15+** and depends on:
 - `MactermKitCore.xcframework` (binary target, C library compiled from upstream Ghostty)
-- `MSDisplayLink` (for VSYNC-coordinated rendering)
 
 ## Build Commands
 
@@ -52,16 +51,7 @@ The `build_ghostty.sh` script:
    - Handles keyboard events, mouse events, and clipboard operations
 
 3. **GhosttyTheme** (`GhosttyTheme/`)
-   - `GhosttyThemeDefinition`: Sendable struct defining colors and palette
-   - `GhosttyThemeCatalog`: Static catalog of pre-defined themes (Dracula, GitHub Dark/Light, Gruvbox, etc.)
-   - Themes can be applied at runtime via `GhosttySurfaceView.applyTheme(_:)`
-
-4. **Platform Stubs** (`PlatformStubs/`)
-   - `TerminalViewRepresentable`: SwiftUI wrapper for cross-platform compatibility
-   - `UITerminalView`: iOS stub for future evolution
-
-5. **ShellCraftKit** (`ShellCraftKit/`)
-   - Stubs for sandboxed in-process shell command execution (future expansion)
+   - `GhosttyThemeDefinition`: Sendable struct defining colors, palette, and `gitHub_Dark` / `gitHub_Light` presets
 
 ### Swift 6 Concurrency & Thread Safety
 
@@ -102,7 +92,7 @@ private func ghostty_wakeup_callback(userdata: UnsafeMutableRawPointer?) {
 
 ## Key Constraints & Patterns
 
-- **No tests directory**: This package currently has no unit tests. When adding tests, ensure they mock C calls or use integration testing patterns.
+- **Tests**: Unit tests live in `Tests/MactermKitTests/`. Run `swift test` before releasing.
 - **Binary target versioning**: `Package.swift` references a specific GitHub release URL for `GhosttyKit.xcframework`. When updating, you must:
   1. Build the xcframework
   2. Create a new GitHub release with the zip

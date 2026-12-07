@@ -68,6 +68,22 @@ index 9a12b9cad..dfed0942d 100644
  GHOSTTY_API void ghostty_surface_free_text(ghostty_surface_t, ghostty_text_s*);
  
  #ifdef __APPLE__
+diff --git a/src/App.zig b/src/App.zig
+index 840dac6ec..c790b61cf 100644
+--- a/src/App.zig
++++ b/src/App.zig
+@@ -525,6 +525,11 @@ fn surfaceMessage(self: *App, surface: *Surface, msg: apprt.surface.Message) !vo
+     // a simple linear search here.
+     if (self.hasSurface(surface)) {
+         try surface.handleMessage(msg);
++    } else {
++        switch (msg) {
++            .program_status => |ps| ps.destroy(),
++            else => {},
++        }
+     }
+ 
+     // Window was not found, it probably quit before we handled the message.
 diff --git a/src/Surface.zig b/src/Surface.zig
 index 369bb2399..6853199dd 100644
 --- a/src/Surface.zig
@@ -392,7 +408,7 @@ index c29009acb..15acebcd5 100644
  
  /// Termio thread data. See termio.ThreadData for docs.
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0f1ee50f7..43f531b80 100644
+index 0f1ee50f7..63e877980 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -379,13 +379,13 @@ pub const StreamHandler = struct {
@@ -420,7 +436,7 @@ index 0f1ee50f7..43f531b80 100644
      }
  
      /// Record a Kitty clipboard protocol session grant so future
-@@ -1947,6 +1950,95 @@ pub const StreamHandler = struct {
+@@ -1947,6 +1950,96 @@ pub const StreamHandler = struct {
      fn progressReport(self: *StreamHandler, report: terminal.osc.Command.ProgressReport) void {
          self.surfaceMessageWriter(.{ .progress_report = report });
      }
@@ -431,11 +447,12 @@ index 0f1ee50f7..43f531b80 100644
 +    ) !void {
 +        switch (value) {
 +            .query => |terminator| {
-+                var msg: termio.Message = .{ .write_small = .{} };
-+                const reply = "\x1b]7501;" ++ terminal.osc.program_status.query_reply;
-+                const resp = try std.fmt.bufPrint(&msg.write_small.data, "{s}{s}", .{ reply, terminator.string() });
-+                msg.write_small.len = @intCast(resp.len);
-+                self.messageWriter(msg);
++                const base = "\x1b]7501;" ++ terminal.osc.program_status.query_reply;
++                const data: []const u8 = switch (terminator) {
++                    .bel => base ++ "\x07",
++                    .st => base ++ "\x1b\\",
++                };
++                self.messageWriter(.{ .write_stable = data });
 +            },
 +
 +            .report => |report| {

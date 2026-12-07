@@ -5,9 +5,9 @@ on:
     branches:
       - main
     paths:
-      - 'Sources/**'
       - 'scripts/**'
-      - 'Package.swift'
+      - 'upstream_ghostty.txt'
+      - '.github/workflows/auto_update.yml'
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
@@ -18,7 +18,7 @@ on:
         default: 'false'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check-upstream:
@@ -28,26 +28,30 @@ jobs:
       latest_ghostty: ${{ steps.check-versions.outputs.latest_ghostty }}
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Fetch Upstream Ghostty Tag
         id: check-versions
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_BUILD: ${{ github.event.inputs.force }}
         run: |
           set -euo pipefail
 
           # Get latest stable release tag of Ghostty using GitHub Releases API
-          # releases/latest strictly returns the latest stable release (excluding tip/draft/prereleases)
-          LATEST_GHOSTTY=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/ghostty-org/ghostty/releases/latest | jq -r .tag_name)
+          LATEST_GHOSTTY=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/ghostty-org/ghostty/releases/latest | jq -r .tag_name)
           if [[ -z "$LATEST_GHOSTTY" || "$LATEST_GHOSTTY" == "null" ]]; then
-            # If releases/latest fails, fallback to tags and filter out 'tip' and pre-releases
-            LATEST_GHOSTTY=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/ghostty-org/ghostty/tags | jq -r '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+            LATEST_GHOSTTY=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/ghostty-org/ghostty/tags | jq -r '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+          fi
+
+          if [[ ! "$LATEST_GHOSTTY" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid Ghostty tag format: '$LATEST_GHOSTTY'" >&2
+            exit 1
           fi
 
           echo "Latest Upstream Ghostty: $LATEST_GHOSTTY"
 
-          # Read currently compiled version
           CURRENT_GHOSTTY=""
           if [[ -f upstream_ghostty.txt ]]; then
             CURRENT_GHOSTTY=$(cat upstream_ghostty.txt)
@@ -55,26 +59,23 @@ jobs:
 
           echo "Current Ghostty: $CURRENT_GHOSTTY"
 
-          if [[ -n "$LATEST_GHOSTTY" && "$LATEST_GHOSTTY" != "null" && "$LATEST_GHOSTTY" != "$CURRENT_GHOSTTY" ]]; then
+          if [[ "$LATEST_GHOSTTY" != "$CURRENT_GHOSTTY" || "$EVENT_NAME" == "push" || "$FORCE_BUILD" == "true" ]]; then
             echo "updates_available=true" >> "$GITHUB_OUTPUT"
             echo "latest_ghostty=$LATEST_GHOSTTY" >> "$GITHUB_OUTPUT"
           else
-            if [[ "${{ github.event_name }}" == "push" || "${{ github.event.inputs.force }}" == "true" ]]; then
-              echo "updates_available=true" >> "$GITHUB_OUTPUT"
-              echo "latest_ghostty=${LATEST_GHOSTTY:-$CURRENT_GHOSTTY}" >> "$GITHUB_OUTPUT"
-            else
-              echo "updates_available=false" >> "$GITHUB_OUTPUT"
-              echo "latest_ghostty=$CURRENT_GHOSTTY" >> "$GITHUB_OUTPUT"
-            fi
+            echo "updates_available=false" >> "$GITHUB_OUTPUT"
+            echo "latest_ghostty=$CURRENT_GHOSTTY" >> "$GITHUB_OUTPUT"
           fi
 
   build-and-release:
     needs: check-upstream
     if: needs.check-upstream.outputs.updates_available == 'true'
+    permissions:
+      contents: write
     runs-on: macos-latest
     steps:
       - name: Checkout Swift Package
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -83,21 +84,25 @@ jobs:
         with:
           version: 0.17.0
 
-      - name: Compile and Release
+      - name: Compile, Test and Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LATEST_GHOSTTY: ${{ needs.check-upstream.outputs.latest_ghostty }}
         run: |
           set -euo pipefail
 
-          mkdir -p ThirdParty
+          if [[ ! "$LATEST_GHOSTTY" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid Ghostty tag format: '$LATEST_GHOSTTY'" >&2
+            exit 1
+          fi
 
+          mkdir -p ThirdParty
           chmod +x scripts/*.sh
 
           # Compile MactermKitCore
           ./scripts/build_ghostty.sh "${LATEST_GHOSTTY}"
 
-          # Zip framework
+          # Zip framework preserving symlinks
           cd ThirdParty/lib
           zip -qy -r ../MactermKitCore.xcframework.zip MactermKitCore.xcframework
           cd ../..
@@ -116,53 +121,54 @@ jobs:
           NEXT_PKG_VERSION="v${VERSION_PARTS[0]}.${VERSION_PARTS[1]}.${NEXT_PATCH}"
           echo "Next Package Version: $NEXT_PKG_VERSION"
 
-          # Update Package.swift
-          cat <<EOF | sed 's/^          //' > Package.swift
-          // swift-tools-version: 6.0
-          import PackageDescription
-
-          let package = Package(
-              name: "MactermKit",
-              platforms: [
-                  .macOS(.v15)
-              ],
-              products: [
-                  .library(
-                      name: "MactermKit",
-                      targets: ["MactermKit"]
-                  )
-              ],
-              dependencies: [
-                  .package(url: "https://github.com/Lakr233/MSDisplayLink.git", from: "2.1.0")
-              ],
-              targets: [
-                  .target(
-                      name: "MactermKit",
-                      dependencies: [
-                          "MactermKitCore",
-                          .product(name: "MSDisplayLink", package: "MSDisplayLink")
-                      ]
-                  ),
-                  .binaryTarget(
-                      name: "MactermKitCore",
-                      url: "https://github.com/SteveShi/MactermKit/releases/download/${NEXT_PKG_VERSION}/MactermKitCore.xcframework.zip",
-                      checksum: "${CHECKSUM}"
-                  )
-              ]
+          # Point Package.swift at the locally built xcframework to compile and run tests before publishing.
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("Package.swift")
+          text = p.read_text(encoding="utf-8")
+          text2, n = re.subn(
+              r'url:\s*"[^"]+",\s*\n\s*checksum:\s*"[^"]+"',
+              'path: "ThirdParty/lib/MactermKitCore.xcframework"',
+              text,
+              count=1,
           )
-          EOF
+          if n != 1:
+              raise SystemExit(f"Failed to point Package.swift to local xcframework (n={n})")
+          p.write_text(text2, encoding="utf-8")
+          PY
+
+          # Verify Swift package builds and passes unit tests before publishing.
+          swift build
+          swift test
+          git checkout -- Package.swift
+
+          # Patch only url and checksum in Package.swift, preserving linkerSettings and MactermKitTests.
+          NEXT_PKG_VERSION="$NEXT_PKG_VERSION" CHECKSUM="$CHECKSUM" python3 - <<'PY'
+          import os, re, pathlib
+          p = pathlib.Path("Package.swift")
+          text = p.read_text(encoding="utf-8")
+          ver = os.environ["NEXT_PKG_VERSION"]
+          cs = os.environ["CHECKSUM"]
+          new_url = f"https://github.com/SteveShi/MactermKit/releases/download/{ver}/MactermKitCore.xcframework.zip"
+          text2, n1 = re.subn(r'(url:\s*")[^"]+(")', rf'\g<1>{new_url}\g<2>', text, count=1)
+          text3, n2 = re.subn(r'(checksum:\s*")[^"]+(")', rf'\g<1>{cs}\g<2>', text2, count=1)
+          if n1 != 1 or n2 != 1:
+              raise SystemExit(f"Failed to patch Package.swift (n1={n1}, n2={n2})")
+          p.write_text(text3, encoding="utf-8")
+          PY
 
           # Save version records
           echo "${LATEST_GHOSTTY}" > upstream_ghostty.txt
 
-          # Configure Git and push
+          # Configure Git and push main before creating Release targeting HEAD.
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Package.swift upstream_ghostty.txt
           git commit -m "Auto-update: Ghostty to ${LATEST_GHOSTTY} [skip ci]"
           git push origin main
 
-          # Create Release and upload asset
+          # Create Release and upload asset on the pushed commit.
           gh release create "${NEXT_PKG_VERSION}" ThirdParty/MactermKitCore.xcframework.zip \
+            --target "$(git rev-parse HEAD)" \
             --title "${NEXT_PKG_VERSION}" \
             --notes "Automatically compiled with Ghostty ${LATEST_GHOSTTY}"
