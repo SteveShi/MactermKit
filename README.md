@@ -1,5 +1,7 @@
 # MactermKit
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 [中文版](README_zh.md)
 
 `MactermKit` is a highly cohesive Swift Package wrapper for the **Ghostty terminal emulation and rendering core**.

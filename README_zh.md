@@ -1,5 +1,7 @@
 # MactermKit 中文文档
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 [English](README.md)
 
 `MactermKit` 是一个高内聚的 **Ghostty 终端模拟与渲染核心** 的 Swift Package 封装包。
