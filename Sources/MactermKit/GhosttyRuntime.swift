@@ -346,6 +346,10 @@ public enum GhosttyTerminalEvent: Sendable, Equatable {
     case programStatus(GhosttyProgramStatusReport)
     /// Progress report updated (ConEmu OSC 9;4).
     case progressReport(GhosttyProgressReport)
+    /// Terminal secure keyboard input mode toggled (e.g. password prompt).
+    case secureInputChanged(Bool)
+    /// Shell edit line state reported via OSC 7502.
+    case shellEditState(String)
     /// Pointer hovered over or exited a link.
     case hoverLink(String?)
 }
@@ -452,6 +456,38 @@ private func ghostty_action_callback(
             progress: p.progress
         )
         dispatchTerminalEvent(.progressReport(report), targetSurfaceToken: targetSurfaceToken)
+        return true
+
+    case GHOSTTY_ACTION_SECURE_INPUT:
+        let mode = action.action.secure_input
+        DispatchQueue.main.async {
+            if let targetSurfaceToken, let view = GhosttyRuntime.shared.surfaceView(forToken: targetSurfaceToken) {
+                let nextState: Bool
+                switch mode {
+                case GHOSTTY_SECURE_INPUT_ON:
+                    nextState = true
+                case GHOSTTY_SECURE_INPUT_OFF:
+                    nextState = false
+                case GHOSTTY_SECURE_INPUT_TOGGLE:
+                    nextState = !view.isSecureInput
+                default:
+                    return
+                }
+                view.applySecureInputState(nextState)
+                view.onEvent?(.secureInputChanged(nextState))
+            }
+        }
+        return true
+
+    case GHOSTTY_ACTION_SHELL_EDIT_STATE:
+        let edit = action.action.shell_edit_state
+        let payload: String
+        if let ptr = edit.payload, edit.len > 0 {
+            payload = String(bytes: UnsafeRawBufferPointer(start: ptr, count: edit.len), encoding: .utf8) ?? ""
+        } else {
+            payload = ""
+        }
+        dispatchTerminalEvent(.shellEditState(payload), targetSurfaceToken: targetSurfaceToken)
         return true
 
     case GHOSTTY_ACTION_MOUSE_SHAPE:

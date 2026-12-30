@@ -115,6 +115,26 @@ public class GhosttySurfaceView: NSView, NSTextInputClient {
     
     /// 读取完整的回滚缓冲区与活跃屏幕文本（保留 ANSI SGR / VT 样式转义序列）
     public func readFullVTText(maxLines: Int = 10000) -> String?
+
+    /// 当前是否处于备用屏幕缓冲区（如 vim / htop / less）
+    public var isAltScreen: Bool { get }
+
+    /// 是否处于安全输入模式（如密码输入提示）
+    public private(set) var isSecureInput: Bool
+
+    /// 当前活跃视口内 0-based 光标位置（列、行）
+    public var cursorGridPosition: (column: Int, row: Int)? { get }
+
+    /// 获取用于定位浮窗的光标视图坐标与屏幕坐标
+    public func cursorRectInView() -> NSRect?
+    public func cursorRectInScreen() -> NSRect?
+
+    /// 读取光标所在活跃行文本及 0-based 列号
+    public func readCursorLineText() -> (line: String, cursorColumn: Int)?
+
+    /// 可选的键盘事件拦截与输入提交后通知钩子（配合 OSC 7502 / 补全浮窗）
+    public var keyEventInterceptor: (@MainActor (GhosttySurfaceView, NSEvent) -> Bool)?
+    public var onKeyInputCommitted: (@MainActor (GhosttySurfaceView, NSEvent) -> Void)?
 }
 ```
 

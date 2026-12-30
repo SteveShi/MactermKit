@@ -9,6 +9,13 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
     public let surfaceToken: UInt64
     public var isReadOnly: Bool = false
     public var menuBuilder: (@MainActor (GhosttySurfaceView, NSEvent) -> NSMenu?)?
+    /// Optional keyboard interceptor invoked before Ghostty processes a keyDown event
+    /// (skipped when read-only or composing IME preedit text). Return `true` to consume the event.
+    public var keyEventInterceptor: (@MainActor (GhosttySurfaceView, NSEvent) -> Bool)?
+    /// Optional notification fired after a keyDown event is forwarded to Ghostty.
+    public var onKeyInputCommitted: (@MainActor (GhosttySurfaceView, NSEvent) -> Void)?
+    /// Whether Ghostty has enabled secure input (e.g. during password entry).
+    public private(set) var isSecureInput: Bool = false
     private nonisolated(unsafe) var surface: ghostty_surface_t? = nil
     private var surfaceConfig = GhosttySurfaceConfiguration()
     private var markedText: String? = nil
@@ -58,6 +65,25 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     /// Whether this surface is currently marked as occluded.
     public private(set) var isOccluded: Bool = false
+
+    /// Whether the surface is currently displaying the alternate screen buffer (e.g. vim, htop, less).
+    public var isAltScreen: Bool {
+        guard let surface = surface else { return false }
+        return ghostty_surface_is_alt_screen(surface)
+    }
+
+    /// Current 0-based cursor position (column, row) within the active terminal area.
+    public var cursorGridPosition: (column: Int, row: Int)? {
+        guard let surface = surface else { return nil }
+        var col: UInt32 = 0
+        var row: UInt32 = 0
+        guard ghostty_surface_cursor_pos(surface, &col, &row) else { return nil }
+        return (Int(col), Int(row))
+    }
+
+    internal func applySecureInputState(_ enabled: Bool) {
+        isSecureInput = enabled
+    }
 
     /// Informs Ghostty whether the surface is occluded (hidden by other windows or off-screen).
     public func setOccluded(_ occluded: Bool) {
@@ -256,15 +282,20 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         if isReadOnly { return }
         guard let surface = surface else { return }
 
+        let markedTextBefore = self.hasMarkedText()
+        if !markedTextBefore, let interceptor = keyEventInterceptor, interceptor(self, event) {
+            return
+        }
+
         let hasControlModifiers = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control)
         let isControlKey = Self.terminalControlKeyCodes.contains(event.keyCode)
-        let markedTextBefore = self.hasMarkedText()
 
         // If not in preedit, and this is a control key or command/ctrl shortcut,
         // bypass interpretKeyEvents to prevent macOS text system from intercepting it.
         if !markedTextBefore && (isControlKey || hasControlModifiers) {
             sendDirectKey(event, to: surface)
             NSAccessibility.post(element: self, notification: .valueChanged)
+            onKeyInputCommitted?(self, event)
             return
         }
 
@@ -282,6 +313,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
                 sendCommittedText(text, to: surface)
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
+            onKeyInputCommitted?(self, event)
             return
         }
 
@@ -291,6 +323,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
                 sendKeyWithText(text, event: event, to: surface)
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
+            onKeyInputCommitted?(self, event)
             return
         }
 
@@ -301,6 +334,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
                 sendDirectKey(event, to: surface)
             }
             NSAccessibility.post(element: self, notification: .valueChanged)
+            onKeyInputCommitted?(self, event)
             return
         }
 
@@ -308,6 +342,7 @@ public class GhosttySurfaceView: NSView, @preconcurrency NSTextInputClient {
         // If we're not composing IME preedit text, send the key directly so it is never dropped!
         if !self.hasMarkedText() && !markedTextBefore {
             sendDirectKey(event, to: surface)
+            onKeyInputCommitted?(self, event)
         }
 
         NSAccessibility.post(element: self, notification: .valueChanged)
@@ -1182,6 +1217,56 @@ extension GhosttySurfaceView {
     /// Reads the entire scrollback buffer and active screen content with VT formatting (ANSI SGR escape sequences).
     public func readFullVTText(maxLines: Int = 10000) -> String? {
         readFullContent(vt: true, maxLines: maxLines)
+    }
+
+    /// Reads the text of a specific 0-based row in the active terminal area.
+    public func readActiveLineText(row: Int) -> String? {
+        guard row >= 0, let surface = surface else { return nil }
+        let size = ghostty_surface_size(surface)
+        guard size.columns > 0, row < Int(size.rows) else { return nil }
+        let maxCol = UInt32(size.columns - 1)
+        let selection = ghostty_selection_s(
+            top_left: ghostty_point_s(tag: GHOSTTY_POINT_ACTIVE, coord: GHOSTTY_POINT_COORD_EXACT, x: 0, y: UInt32(row)),
+            bottom_right: ghostty_point_s(tag: GHOSTTY_POINT_ACTIVE, coord: GHOSTTY_POINT_COORD_EXACT, x: maxCol, y: UInt32(row)),
+            rectangle: false
+        )
+        var textStruct = ghostty_text_s()
+        guard ghostty_surface_read_text(surface, selection, &textStruct) else { return nil }
+        defer { ghostty_surface_free_text(surface, &textStruct) }
+        guard let textPtr = textStruct.text else { return "" }
+        let rawBytes = UnsafeRawBufferPointer(start: textPtr, count: Int(textStruct.text_len))
+        return String(decoding: rawBytes, as: UTF8.self)
+    }
+
+    /// Reads the active terminal line currently containing the cursor, along with its 0-based column.
+    public func readCursorLineText() -> (line: String, cursorColumn: Int)? {
+        guard let pos = cursorGridPosition,
+              let line = readActiveLineText(row: pos.row) else {
+            return nil
+        }
+        return (line, pos.column)
+    }
+
+    /// Returns the live terminal cursor rect in this view's AppKit coordinates (origin at bottom-left).
+    public func cursorRectInView() -> NSRect? {
+        guard let surface = surface else { return nil }
+        var x: Double = 0
+        var y: Double = 0
+        var w: Double = 0
+        var h: Double = 0
+        ghostty_surface_ime_point(surface, &x, &y, &w, &h)
+        let logicalW = CGFloat(w)
+        let logicalH = max(CGFloat(h), CGFloat(surfaceConfig.fontSize > 0 ? surfaceConfig.fontSize : 14))
+        let logicalX = CGFloat(x)
+        let logicalY = bounds.height - CGFloat(y)
+        return NSRect(x: logicalX, y: logicalY, width: logicalW, height: logicalH)
+    }
+
+    /// Returns the live terminal cursor rect in macOS screen coordinates.
+    public func cursorRectInScreen() -> NSRect? {
+        guard let rectInView = cursorRectInView() else { return nil }
+        let rectInWindow = self.convert(rectInView, to: nil)
+        return self.window?.convertToScreen(rectInWindow) ?? rectInWindow
     }
 
     /// Executes a Ghostty binding action by its string name (e.g. "clear_screen", "reset").

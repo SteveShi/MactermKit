@@ -1,12 +1,13 @@
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 9a12b9cad..dfed0942d 100644
+index 9a12b9cad..f9701aa86 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
-@@ -1016,8 +1016,39 @@ typedef enum {
+@@ -1016,8 +1016,45 @@ typedef enum {
    GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
    GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
    GHOSTTY_ACTION_RESIZE_WINDOW,
 +  GHOSTTY_ACTION_PROGRAM_STATUS,
++  GHOSTTY_ACTION_SHELL_EDIT_STATE,
  } ghostty_action_tag_e;
  
 +typedef enum {
@@ -39,26 +40,34 @@ index 9a12b9cad..dfed0942d 100644
 +  const ghostty_action_program_status_report_s* report;
 +} ghostty_action_program_status_s;
 +
++typedef struct {
++  const char* payload;
++  size_t len;
++} ghostty_action_shell_edit_state_s;
++
  typedef union {
    ghostty_action_split_direction_e new_split;
    ghostty_action_fullscreen_e toggle_fullscreen;
-@@ -1060,6 +1091,7 @@ typedef union {
+@@ -1060,6 +1097,8 @@ typedef union {
    ghostty_action_search_selected_s search_selected;
    ghostty_action_readonly_e readonly;
    ghostty_action_open_config_e open_config;
 +  ghostty_action_program_status_s program_status;
++  ghostty_action_shell_edit_state_s shell_edit_state;
  } ghostty_action_u;
  
  typedef struct {
-@@ -1192,6 +1224,7 @@ GHOSTTY_API void ghostty_surface_set_occlusion(ghostty_surface_t, bool);
+@@ -1192,6 +1231,9 @@ GHOSTTY_API void ghostty_surface_set_occlusion(ghostty_surface_t, bool);
  GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t);
  GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
  GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
 +GHOSTTY_API uint64_t ghostty_surface_pid(ghostty_surface_t);
++GHOSTTY_API bool ghostty_surface_is_alt_screen(ghostty_surface_t);
++GHOSTTY_API bool ghostty_surface_cursor_pos(ghostty_surface_t, uint32_t*, uint32_t*);
  GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);
  GHOSTTY_API void ghostty_surface_set_color_scheme(ghostty_surface_t,
                                                       ghostty_color_scheme_e);
-@@ -1239,6 +1272,9 @@ GHOSTTY_API bool ghostty_surface_read_selection(ghostty_surface_t, ghostty_text_
+@@ -1239,6 +1281,9 @@ GHOSTTY_API bool ghostty_surface_read_selection(ghostty_surface_t, ghostty_text_
  GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
                                                ghostty_selection_s,
                                                ghostty_text_s*);
@@ -69,26 +78,27 @@ index 9a12b9cad..dfed0942d 100644
  
  #ifdef __APPLE__
 diff --git a/src/App.zig b/src/App.zig
-index 840dac6ec..c790b61cf 100644
+index 840dac6ec..9b71c2711 100644
 --- a/src/App.zig
 +++ b/src/App.zig
-@@ -525,6 +525,11 @@ fn surfaceMessage(self: *App, surface: *Surface, msg: apprt.surface.Message) !vo
+@@ -525,6 +525,12 @@ fn surfaceMessage(self: *App, surface: *Surface, msg: apprt.surface.Message) !vo
      // a simple linear search here.
      if (self.hasSurface(surface)) {
          try surface.handleMessage(msg);
 +    } else {
 +        switch (msg) {
 +            .program_status => |ps| ps.destroy(),
++            .shell_edit_state => |s| s.destroy(),
 +            else => {},
 +        }
      }
  
      // Window was not found, it probably quit before we handled the message.
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 369bb2399..6853199dd 100644
+index 369bb2399..8535bd16b 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -1063,6 +1063,17 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+@@ -1063,6 +1063,28 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
  
          .resize_window => |size| try self.resizeWindow(size),
  
@@ -103,10 +113,21 @@ index 369bb2399..6853199dd 100644
 +            };
 +        },
 +
++        .shell_edit_state => |s| {
++            defer s.destroy();
++            _ = self.rt_app.performAction(
++                .{ .surface = self },
++                .shell_edit_state,
++                s.toAction(),
++            ) catch |err| {
++                log.warn("apprt failed to report shell edit state err={}", .{err});
++            };
++        },
++
          .color_change => |change| color_change: {
              // Notify our apprt, but don't send a mode 2031 DSR report
              // because VT sequences were used to change the color.
-@@ -2156,6 +2167,35 @@ pub fn dumpTextLocked(
+@@ -2156,6 +2178,35 @@ pub fn dumpTextLocked(
      };
  }
  
@@ -142,7 +163,7 @@ index 369bb2399..6853199dd 100644
  /// Returns true if the terminal has a selection.
  pub fn hasSelection(self: *const Surface) bool {
      self.renderer_state.mutex.lockUncancelable(global.io());
-@@ -6679,6 +6719,11 @@ pub fn getProcessInfo(self: *Surface, comptime info: ProcessInfo) ?ProcessInfo.T
+@@ -6679,6 +6730,11 @@ pub fn getProcessInfo(self: *Surface, comptime info: ProcessInfo) ?ProcessInfo.T
      return self.io.getProcessInfo(info);
  }
  
@@ -155,28 +176,32 @@ index 369bb2399..6853199dd 100644
      const testing = std.testing;
  
 diff --git a/src/apprt/action.zig b/src/apprt/action.zig
-index 708898e76..be10e2c96 100644
+index 708898e76..e4363d676 100644
 --- a/src/apprt/action.zig
 +++ b/src/apprt/action.zig
-@@ -364,6 +364,9 @@ pub const Action = union(Key) {
+@@ -364,6 +364,12 @@ pub const Action = union(Key) {
      /// split or the window is fullscreen.
      resize_window: ResizeWindow,
  
 +    /// Report program status (OSC 7501).
 +    program_status: ProgramStatus,
 +
++    /// Report shell edit line state (OSC 7502).
++    shell_edit_state: ShellEditState,
++
      /// Sync with: ghostty_action_tag_e
      pub const Key = enum(c_int) {
          quit,
-@@ -436,6 +439,7 @@ pub const Action = union(Key) {
+@@ -436,6 +442,8 @@ pub const Action = union(Key) {
          copy_title_to_clipboard,
          move_tab_to_new_window,
          resize_window,
 +        program_status,
++        shell_edit_state,
  
          test "ghostty.h Action.Key" {
              try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
-@@ -1084,6 +1088,67 @@ pub const OpenConfig = enum(c_int) {
+@@ -1084,6 +1092,100 @@ pub const OpenConfig = enum(c_int) {
      }
  };
  
@@ -241,11 +266,44 @@ index 708898e76..be10e2c96 100644
 +    }
 +};
 +
++/// OSC 7502 Shell Edit State Action
++pub const ShellEditState = struct {
++    pub const C = extern struct {
++        payload: [*]const u8,
++        len: usize,
++    };
++
++    pub const Heap = struct {
++        alloc: std.mem.Allocator,
++        payload: [:0]u8,
++
++        pub fn destroy(self: *Heap) void {
++            const alloc = self.alloc;
++            alloc.free(self.payload);
++            alloc.destroy(self);
++        }
++
++        pub fn toAction(self: *const Heap) ShellEditState {
++            return .{
++                .payload = self.payload.ptr,
++                .len = self.payload.len,
++            };
++        }
++    };
++
++    payload: [*]const u8,
++    len: usize,
++
++    pub fn cval(self: ShellEditState) C {
++        return .{ .payload = self.payload, .len = self.len };
++    }
++};
++
  test {
      _ = compat_testing.refAllDeclsRecursive(@This());
  }
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 697f0a786..5b1ad7176 100644
+index 697f0a786..368c0489f 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
 @@ -1976,6 +1976,56 @@ pub const CAPI = struct {
@@ -305,7 +363,7 @@ index 697f0a786..5b1ad7176 100644
      export fn ghostty_surface_free_text(_: *Surface, ptr: *Text) void {
          ptr.deinit();
      }
-@@ -2015,6 +2065,11 @@ pub const CAPI = struct {
+@@ -2015,6 +2065,32 @@ pub const CAPI = struct {
          return surface.core_surface.getProcessInfo(.foreground_pid) orelse 0;
      }
  
@@ -314,19 +372,43 @@ index 697f0a786..5b1ad7176 100644
 +        return surface.core_surface.getChildPid();
 +    }
 +
++    /// Returns true if the terminal surface is currently displaying the alternate screen buffer.
++    export fn ghostty_surface_is_alt_screen(surface: *Surface) bool {
++        surface.core_surface.renderer_state.mutex.lockUncancelable(global.io());
++        defer surface.core_surface.renderer_state.mutex.unlock(global.io());
++        return surface.core_surface.renderer_state.terminal.screens.active_key == .alternate;
++    }
++
++    /// Writes the active cursor column and row (0-based within the active area).
++    export fn ghostty_surface_cursor_pos(
++        surface: *Surface,
++        col: *u32,
++        row: *u32,
++    ) bool {
++        surface.core_surface.renderer_state.mutex.lockUncancelable(global.io());
++        defer surface.core_surface.renderer_state.mutex.unlock(global.io());
++        const cursor = surface.core_surface.renderer_state.terminal.screens.active.cursor;
++        col.* = @intCast(cursor.x);
++        row.* = @intCast(cursor.y);
++        return true;
++    }
++
      /// Returns the PTY name for the surface. The returned string must be
      /// freed by the caller via ghostty_string_free.
      export fn ghostty_surface_tty_name(surface: *Surface) String {
 diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
-index 3b1a04d8a..1d5af3b07 100644
+index 3b1a04d8a..e177a3ad4 100644
 --- a/src/apprt/surface.zig
 +++ b/src/apprt/surface.zig
-@@ -109,6 +109,9 @@ pub const Message = union(enum) {
+@@ -109,6 +109,12 @@ pub const Message = union(enum) {
      /// Show a desktop notification.
      desktop_notification: DesktopNotification,
  
 +    /// Report program status (OSC 7501) to the surface.
 +    program_status: *apprt.action.ProgramStatus.Heap,
++
++    /// Report shell edit state (OSC 7502) to the surface.
++    shell_edit_state: *apprt.action.ShellEditState.Heap,
 +
      /// Health status change for the renderer.
      renderer_health: renderer.Health,
@@ -377,10 +459,18 @@ index df57e0f4f..bf19813ee 100644
      if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
  
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 49bd6e0cd..b9b8e1ceb 100644
+index 49bd6e0cd..ff27ada87 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
-@@ -857,3 +857,8 @@ pub const ThreadData = struct {
+@@ -346,6 +346,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+         .terminal_stream = .init(.{
+             .allocator = alloc,
+             .handler = handler,
++            .osc_unknown_max_bytes = 4096,
+         }),
+         .thread_enter_state = thread_enter_state,
+     };
+@@ -857,3 +858,8 @@ pub const ThreadData = struct {
  pub fn getProcessInfo(self: *Termio, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
      return self.backend.getProcessInfo(info);
  }
@@ -408,7 +498,7 @@ index c29009acb..15acebcd5 100644
  
  /// Termio thread data. See termio.ThreadData for docs.
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0f1ee50f7..63e877980 100644
+index 0f1ee50f7..002b10e15 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -379,13 +379,13 @@ pub const StreamHandler = struct {
@@ -416,12 +506,13 @@ index 0f1ee50f7..63e877980 100644
              .apc_put_slice => self.apc.feedSlice(self.alloc, value.bytes),
              .kitty_clipboard => try self.kittyClipboard(value),
 +            .program_status => try self.programStatus(value),
++            .osc_unknown => try self.oscUnknown(value),
  
              // Unimplemented
              .title_push,
              .title_pop,
              .kitty_dnd,
-             .osc_unknown,
+-            .osc_unknown,
 -            .program_status,
              => {},
          }
@@ -436,7 +527,7 @@ index 0f1ee50f7..63e877980 100644
      }
  
      /// Record a Kitty clipboard protocol session grant so future
-@@ -1947,6 +1950,96 @@ pub const StreamHandler = struct {
+@@ -1947,6 +1950,113 @@ pub const StreamHandler = struct {
      fn progressReport(self: *StreamHandler, report: terminal.osc.Command.ProgressReport) void {
          self.surfaceMessageWriter(.{ .progress_report = report });
      }
@@ -529,6 +620,23 @@ index 0f1ee50f7..63e877980 100644
 +            },
 +        };
 +        self.surfaceMessageWriter(.{ .program_status = req });
++    }
++
++    fn oscUnknown(
++        self: *StreamHandler,
++        value: terminal.osc.Command.Unknown,
++    ) !void {
++        const prefix = "7502;";
++        if (!std.mem.startsWith(u8, value.content, prefix)) return;
++        const payload = value.content[prefix.len..];
++        const req = try self.alloc.create(apprt.action.ShellEditState.Heap);
++        errdefer self.alloc.destroy(req);
++        const payload_z = try self.alloc.dupeSentinel(u8, payload, 0);
++        req.* = .{
++            .alloc = self.alloc,
++            .payload = payload_z,
++        };
++        self.surfaceMessageWriter(.{ .shell_edit_state = req });
 +    }
  };
  

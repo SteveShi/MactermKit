@@ -115,6 +115,26 @@ public class GhosttySurfaceView: NSView, NSTextInputClient {
     
     /// Reads the entire scrollback buffer and active screen content with VT formatting (ANSI SGR escape sequences)
     public func readFullVTText(maxLines: Int = 10000) -> String?
+
+    /// Whether the terminal is currently displaying the alternate screen buffer (e.g. vim, htop)
+    public var isAltScreen: Bool { get }
+
+    /// Whether Ghostty has enabled secure keyboard input (e.g. password prompts)
+    public private(set) var isSecureInput: Bool
+
+    /// Current 0-based cursor position (column, row) within the active viewport
+    public var cursorGridPosition: (column: Int, row: Int)? { get }
+
+    /// Live cursor rects in view and screen coordinates for anchored popups
+    public func cursorRectInView() -> NSRect?
+    public func cursorRectInScreen() -> NSRect?
+
+    /// Reads the active line containing the cursor and its 0-based column
+    public func readCursorLineText() -> (line: String, cursorColumn: Int)?
+
+    /// Optional keyDown interceptor and post-input notification hooks
+    public var keyEventInterceptor: (@MainActor (GhosttySurfaceView, NSEvent) -> Bool)?
+    public var onKeyInputCommitted: (@MainActor (GhosttySurfaceView, NSEvent) -> Void)?
 }
 ```
 
