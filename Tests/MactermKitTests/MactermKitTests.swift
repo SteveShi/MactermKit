@@ -294,6 +294,11 @@ final class MactermKitTests: XCTestCase {
         let invalidUTF8 = Data([0x68, 0x69, 0xFF, 0x0A, 0x62, 0x79, 0x65])
         let decoded = String(decoding: invalidUTF8, as: UTF8.self)
         XCTAssertEqual(GhosttySurfaceView.tailLines(of: decoded, maxLines: 1), "bye")
+
+        // Ghostty VT formatter emits CRLF (\r\n), which Swift treats as a single Character != "\n".
+        XCTAssertEqual(GhosttySurfaceView.tailLines(of: "a\r\nb\r\nc", maxLines: 2), "b\r\nc")
+        XCTAssertEqual(GhosttySurfaceView.tailLines(of: "a\r\nb\r\nc\r\n", maxLines: 2), "c\r\n")
+        XCTAssertEqual(GhosttySurfaceView.tailLines(of: "line1\r\nline2\r\nline3\r\nline4", maxLines: 2), "line3\r\nline4")
     }
 
     @MainActor

@@ -1158,14 +1158,17 @@ extension GhosttySurfaceView {
         let trimmed = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
+        // Scan UTF-8 LF (0x0A) bytes rather than Swift Characters so CRLF ("\r\n")
+        // sequences emitted by Ghostty's VT formatter are counted as line breaks.
+        let utf8 = fullText.utf8
         var newlineCount = 0
-        var idx = fullText.endIndex
-        while idx > fullText.startIndex {
-            idx = fullText.index(before: idx)
-            if fullText[idx] == "\n" {
+        var idx = utf8.endIndex
+        while idx > utf8.startIndex {
+            idx = utf8.index(before: idx)
+            if utf8[idx] == 0x0A {
                 newlineCount += 1
                 if newlineCount == maxLines {
-                    let start = fullText.index(after: idx)
+                    let start = utf8.index(after: idx)
                     return String(fullText[start...])
                 }
             }
